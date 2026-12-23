@@ -1,4 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { PLATFORM_PERMISSIONS } from '../../../constants/permissions';
+import {
+    isPlatformRequestCancellation,
+    shouldCommitScopedPlatformResponse,
+    usePlatformOwnerKey,
+    type PlatformOwnerScopeOptions,
+} from '../../platform-admin/utils/platform-owner-scope';
 import {
     getTenantById,
     isProposedTenantStatus,
@@ -20,14 +27,21 @@ interface TenantDetailModalProps {
     onTenantUpdated: (tenant: ManagedTenant) => void;
 }
 
+const TENANT_DETAIL_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'tenant-detail-modal',
+    requiredPermissions: [PLATFORM_PERMISSIONS.TENANTS_MANAGE],
+};
+
 export const TenantDetailModal: React.FC<TenantDetailModalProps> = ({
     tenant,
     canManageTenants,
     onClose,
     onTenantUpdated,
 }) => {
+    const ownerKey = usePlatformOwnerKey(TENANT_DETAIL_OWNER_SCOPE);
+
     const [detail, setDetail] = useState<ManagedTenant>(tenant);
-    const [isLoadingDetail, setIsLoadingDetail] = useState(true);
+    const [settledFetchKey, setSettledFetchKey] = useState<string | null>(null);
     const [detailError, setDetailError] = useState('');
 
     const [selectedStatus, setSelectedStatus] = useState<ProposedTenantStatus>(
@@ -37,40 +51,34 @@ export const TenantDetailModal: React.FC<TenantDetailModalProps> = ({
     const [statusError, setStatusError] = useState('');
     const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
 
+    const isMountedRef = useRef(true);
+    const activeOwnerRef = useRef<string | null>(ownerKey);
+    const detailVersionRef = useRef(0);
     const isUpdatingRef = useRef(false);
     const closeButtonRef = useRef<HTMLButtonElement>(null);
 
+    const targetFetchKey = ownerKey ? `${ownerKey}::${tenant.id}` : null;
+    const isLoadingDetail = Boolean(targetFetchKey) && settledFetchKey !== targetFetchKey;
+
     useEffect(() => {
-        let isActive = true;
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
 
-        getTenantById(tenant.id)
-            .then((response) => {
-                if (!isActive) return;
-                setDetail(response.tenant);
-                if (isProposedTenantStatus(response.tenant.status)) {
-                    setSelectedStatus(response.tenant.status);
-                }
-            })
-            .catch((error: unknown) => {
-                if (!isActive) return;
-                if (isTenantBackendUnavailableError(error)) {
-                    setDetailError(
-                        'Tenant detail endpoint is unavailable or pending backend implementation.'
-                    );
-                } else {
-                    setDetailError(
-                        error instanceof Error && error.message
-                            ? error.message
-                            : 'Unable to load latest tenant details.'
-                    );
-                }
-            })
-            .finally(() => {
-                if (isActive) {
-                    setIsLoadingDetail(false);
-                }
-            });
+    useEffect(() => {
+        activeOwnerRef.current = ownerKey;
+        const leavingOwnerKey = ownerKey;
+        return () => {
+            if (activeOwnerRef.current === leavingOwnerKey) {
+                activeOwnerRef.current = null;
+            }
+            detailVersionRef.current += 1;
+        };
+    }, [ownerKey]);
 
+    useEffect(() => {
         const frameId = requestAnimationFrame(() => {
             closeButtonRef.current?.focus();
         });
@@ -84,11 +92,93 @@ export const TenantDetailModal: React.FC<TenantDetailModalProps> = ({
 
         document.addEventListener('keydown', handleKeyDown);
         return () => {
-            isActive = false;
             cancelAnimationFrame(frameId);
             document.removeEventListener('keydown', handleKeyDown);
         };
-    }, [tenant.id, onClose]);
+    }, [onClose]);
+
+    useEffect(() => {
+        if (!targetFetchKey || !ownerKey) return;
+
+        let isActive = true;
+        const controller = new AbortController();
+        const capturedOwnerKey = ownerKey;
+        const capturedFetchKey = targetFetchKey;
+        const currentVersion = ++detailVersionRef.current;
+
+        getTenantById(tenant.id, controller.signal)
+            .then((response) => {
+                if (
+                    !isActive ||
+                    !isMountedRef.current ||
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        detailVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setDetail(response.tenant);
+                setDetailError('');
+                if (isProposedTenantStatus(response.tenant.status)) {
+                    setSelectedStatus(response.tenant.status);
+                }
+                setSettledFetchKey(capturedFetchKey);
+            })
+            .catch((error: unknown) => {
+                if (isPlatformRequestCancellation(error, controller.signal)) {
+                    if (
+                        isActive &&
+                        isMountedRef.current &&
+                        !controller.signal.aborted &&
+                        shouldCommitScopedPlatformResponse(
+                            activeOwnerRef.current,
+                            capturedOwnerKey,
+                            detailVersionRef.current,
+                            currentVersion,
+                            false
+                        )
+                    ) {
+                        setSettledFetchKey(capturedFetchKey);
+                    }
+                    return;
+                }
+                if (
+                    !isActive ||
+                    !isMountedRef.current ||
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        detailVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (isTenantBackendUnavailableError(error)) {
+                    setDetailError(
+                        'Tenant detail endpoint is unavailable or pending backend implementation.'
+                    );
+                } else {
+                    setDetailError(
+                        error instanceof Error && error.message
+                            ? error.message
+                            : 'Unable to load latest tenant details.'
+                    );
+                }
+                setSettledFetchKey(capturedFetchKey);
+            });
+
+        return () => {
+            isActive = false;
+            detailVersionRef.current += 1;
+            controller.abort();
+        };
+    }, [tenant.id, ownerKey, targetFetchKey]);
 
     const handleStatusUpdate = async (event: React.FormEvent<HTMLFormElement>) => {
         event.preventDefault();

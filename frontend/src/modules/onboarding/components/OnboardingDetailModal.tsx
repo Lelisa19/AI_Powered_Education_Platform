@@ -1,4 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { PLATFORM_PERMISSIONS } from '../../../constants/permissions';
+import {
+    isPlatformRequestCancellation,
+    shouldCommitScopedPlatformResponse,
+    usePlatformOwnerKey,
+    type PlatformOwnerScopeOptions,
+} from '../../platform-admin/utils/platform-owner-scope';
 import { DomainVerificationBadge } from '../../domains/components/DomainVerificationBadge';
 import {
     getOnboardingByTenantId,
@@ -23,6 +30,11 @@ interface OnboardingDetailModalProps {
     onOpenInviteModal: (record: SchoolOnboardingRecord) => void;
 }
 
+const ONBOARDING_DETAIL_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'onboarding-detail-modal',
+    requiredPermissions: [PLATFORM_PERMISSIONS.ONBOARDING_MANAGE],
+};
+
 export const OnboardingDetailModal: React.FC<OnboardingDetailModalProps> = ({
     record,
     canManageOnboarding,
@@ -30,56 +42,49 @@ export const OnboardingDetailModal: React.FC<OnboardingDetailModalProps> = ({
     onRecordUpdated,
     onOpenInviteModal,
 }) => {
+    const ownerKey = usePlatformOwnerKey(ONBOARDING_DETAIL_OWNER_SCOPE);
+
     const [detail, setDetail] = useState<SchoolOnboardingRecord>(record);
     const [invitationDetail, setInvitationDetail] = useState<PrimarySchoolAdminInvitation | null>(
         record.primaryAdminInvitation ?? null
     );
-    const [isLoadingDetail, setIsLoadingDetail] = useState(true);
+    const [settledFetchKey, setSettledFetchKey] = useState<string | null>(null);
     const [detailError, setDetailError] = useState('');
 
     const [actionNotice, setActionNotice] = useState('');
     const [actionError, setActionError] = useState('');
     const [isMutatingInvitation, setIsMutatingInvitation] = useState(false);
 
+    const isMountedRef = useRef(true);
+    const activeOwnerRef = useRef<string | null>(ownerKey);
+    const recordVersionRef = useRef(0);
+    const invitationVersionRef = useRef(0);
     const isBusyRef = useRef(false);
     const closeButtonRef = useRef<HTMLButtonElement>(null);
 
+    const targetFetchKey = ownerKey ? `${ownerKey}::${record.tenant.id}` : null;
+    const isLoadingDetail = Boolean(targetFetchKey) && settledFetchKey !== targetFetchKey;
+
     useEffect(() => {
-        let isActive = true;
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
 
-        Promise.allSettled([
-            getOnboardingByTenantId(record.tenant.id),
-            getPrimaryAdminInvitationStatus(record.tenant.id),
-        ])
-            .then(([recordResult, invitationResult]) => {
-                if (!isActive) return;
+    useEffect(() => {
+        activeOwnerRef.current = ownerKey;
+        const leavingOwnerKey = ownerKey;
+        return () => {
+            if (activeOwnerRef.current === leavingOwnerKey) {
+                activeOwnerRef.current = null;
+            }
+            recordVersionRef.current += 1;
+            invitationVersionRef.current += 1;
+        };
+    }, [ownerKey]);
 
-                if (recordResult.status === 'fulfilled') {
-                    setDetail(recordResult.value.record);
-                    if (recordResult.value.record.primaryAdminInvitation !== undefined) {
-                        setInvitationDetail(recordResult.value.record.primaryAdminInvitation ?? null);
-                    }
-                } else {
-                    const err: unknown = recordResult.reason;
-                    setDetailError(
-                        isOnboardingBackendUnavailableError(err)
-                            ? 'Onboarding detail endpoint is unavailable or pending backend implementation.'
-                            : err instanceof Error && err.message
-                              ? err.message
-                              : 'Unable to load latest onboarding details.'
-                    );
-                }
-
-                if (invitationResult.status === 'fulfilled') {
-                    setInvitationDetail(invitationResult.value.invitation);
-                }
-            })
-            .finally(() => {
-                if (isActive) {
-                    setIsLoadingDetail(false);
-                }
-            });
-
+    useEffect(() => {
         const frameId = requestAnimationFrame(() => {
             closeButtonRef.current?.focus();
         });
@@ -93,11 +98,177 @@ export const OnboardingDetailModal: React.FC<OnboardingDetailModalProps> = ({
 
         document.addEventListener('keydown', handleKeyDown);
         return () => {
-            isActive = false;
             cancelAnimationFrame(frameId);
             document.removeEventListener('keydown', handleKeyDown);
         };
-    }, [record.tenant.id, onClose]);
+    }, [onClose]);
+
+    useEffect(() => {
+        if (!targetFetchKey || !ownerKey) return;
+
+        let isActive = true;
+        const capturedOwnerKey = ownerKey;
+        const capturedFetchKey = targetFetchKey;
+
+        // Independent request stream 1: onboarding record detail
+        const recordController = new AbortController();
+        const currentRecordVersion = ++recordVersionRef.current;
+
+        // Independent request stream 2: primary admin invitation status
+        const invitationController = new AbortController();
+        const currentInvitationVersion = ++invitationVersionRef.current;
+
+        let recordSettled = false;
+        let invitationSettled = false;
+        let invitationResolved = false;
+
+        const maybeFinalizeLoading = () => {
+            if (
+                recordSettled &&
+                invitationSettled &&
+                isActive &&
+                isMountedRef.current &&
+                activeOwnerRef.current === capturedOwnerKey &&
+                recordVersionRef.current === currentRecordVersion &&
+                invitationVersionRef.current === currentInvitationVersion
+            ) {
+                setSettledFetchKey(capturedFetchKey);
+            }
+        };
+
+        getOnboardingByTenantId(record.tenant.id, recordController.signal)
+            .then((response) => {
+                if (
+                    !isActive ||
+                    !isMountedRef.current ||
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        recordVersionRef.current,
+                        currentRecordVersion,
+                        recordController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setDetail(response.record);
+                setDetailError('');
+                if (
+                    !invitationResolved &&
+                    response.record.primaryAdminInvitation !== undefined
+                ) {
+                    setInvitationDetail(response.record.primaryAdminInvitation ?? null);
+                }
+                recordSettled = true;
+                maybeFinalizeLoading();
+            })
+            .catch((err: unknown) => {
+                if (isPlatformRequestCancellation(err, recordController.signal)) {
+                    if (
+                        isActive &&
+                        isMountedRef.current &&
+                        !recordController.signal.aborted &&
+                        shouldCommitScopedPlatformResponse(
+                            activeOwnerRef.current,
+                            capturedOwnerKey,
+                            recordVersionRef.current,
+                            currentRecordVersion,
+                            false
+                        )
+                    ) {
+                        recordSettled = true;
+                        maybeFinalizeLoading();
+                    }
+                    return;
+                }
+                if (
+                    !isActive ||
+                    !isMountedRef.current ||
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        recordVersionRef.current,
+                        currentRecordVersion,
+                        recordController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setDetailError(
+                    isOnboardingBackendUnavailableError(err)
+                        ? 'Onboarding detail endpoint is unavailable or pending backend implementation.'
+                        : err instanceof Error && err.message
+                          ? err.message
+                          : 'Unable to load latest onboarding details.'
+                );
+                recordSettled = true;
+                maybeFinalizeLoading();
+            });
+
+        getPrimaryAdminInvitationStatus(record.tenant.id, invitationController.signal)
+            .then((response) => {
+                if (
+                    !isActive ||
+                    !isMountedRef.current ||
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        invitationVersionRef.current,
+                        currentInvitationVersion,
+                        invitationController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                invitationResolved = true;
+                setInvitationDetail(response.invitation);
+                invitationSettled = true;
+                maybeFinalizeLoading();
+            })
+            .catch((err: unknown) => {
+                if (isPlatformRequestCancellation(err, invitationController.signal)) {
+                    if (
+                        isActive &&
+                        isMountedRef.current &&
+                        !invitationController.signal.aborted &&
+                        shouldCommitScopedPlatformResponse(
+                            activeOwnerRef.current,
+                            capturedOwnerKey,
+                            invitationVersionRef.current,
+                            currentInvitationVersion,
+                            false
+                        )
+                    ) {
+                        invitationSettled = true;
+                        maybeFinalizeLoading();
+                    }
+                    return;
+                }
+                if (
+                    !isActive ||
+                    !isMountedRef.current ||
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        invitationVersionRef.current,
+                        currentInvitationVersion,
+                        invitationController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                invitationSettled = true;
+                maybeFinalizeLoading();
+            });
+
+        return () => {
+            isActive = false;
+            recordVersionRef.current += 1;
+            invitationVersionRef.current += 1;
+            recordController.abort();
+            invitationController.abort();
+        };
+    }, [record.tenant.id, ownerKey, targetFetchKey]);
 
     const applyInvitationMutation = (
         response: PrimaryAdminInvitationResponse,

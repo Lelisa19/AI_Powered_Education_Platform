@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTenantContext } from '../../../app/providers/TenantProvider';
 import { PERMISSIONS } from '../../../constants/permissions';
 import { useAuth } from '../../../hooks/useAuth';
@@ -10,6 +10,11 @@ import {
     isFinanceBackendUnavailableError,
 } from '../../accountants/services/accountant-service';
 import type { FinancialReportSummary } from '../../accountants/types/accountant.types';
+import {
+    deriveFinanceOwnerKey,
+    deriveSchoolFinanceIdentity,
+    shouldCommitScopedFinanceResponse,
+} from '../../accountants/utils/finance-owner-scope';
 
 export interface SchoolAdminFinancialSummaryState {
     summary: FinancialReportSummary | null;
@@ -21,6 +26,14 @@ export interface SchoolAdminFinancialSummaryState {
     reload: () => void;
 }
 
+interface ScopedAdminSummaryState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    summary: FinancialReportSummary | null;
+    error: string | null;
+    isBackendUnavailable: boolean;
+}
+
 export function useSchoolAdminFinancialSummary(): SchoolAdminFinancialSummaryState {
     const { user } = useAuth();
     const { tenantId, classification } = useTenantContext();
@@ -30,77 +43,113 @@ export function useSchoolAdminFinancialSummary(): SchoolAdminFinancialSummarySta
     const canReadPayments = hasPermission(PERMISSIONS.PAYMENTS.READ);
     const canAccessFinance = canReadReports && canReadPayments;
 
-    const isSchoolSession =
-        user?.accountType === 'SCHOOL' &&
-        classification === 'SCHOOL' &&
-        Boolean(tenantId) &&
-        user.tenantId === tenantId;
+    const identity = useMemo(
+        () => deriveSchoolFinanceIdentity(user, tenantId, classification),
+        [classification, tenantId, user]
+    );
+    const ownerKey = deriveFinanceOwnerKey(
+        identity,
+        canReadReports,
+        PERMISSIONS.REPORTS.READ
+    );
 
-    const [summary, setSummary] = useState<FinancialReportSummary | null>(null);
-    const [error, setError] = useState<string | null>(null);
-    const [isBackendUnavailable, setIsBackendUnavailable] = useState(false);
-    const [settledKey, setSettledKey] = useState<string | null>(null);
+    const [summaryState, setSummaryState] = useState<ScopedAdminSummaryState>({
+        ownerKey: null,
+        requestKey: null,
+        summary: null,
+        error: null,
+        isBackendUnavailable: false,
+    });
 
     const [reloadCounter, setReloadCounter] = useState(0);
+    const activeOwnerRef = useRef<string | null>(ownerKey);
     const requestVersionRef = useRef(0);
 
-    const currentKey =
-        isSchoolSession && canReadReports ? `summary:${reloadCounter}` : 'summary:disabled';
-    const isLoading = isSchoolSession && canReadReports && settledKey !== currentKey;
+    const requestKey = ownerKey ? `${ownerKey}|${reloadCounter}` : null;
+    const isLoading = Boolean(requestKey && summaryState.requestKey !== requestKey);
 
     const reload = useCallback(() => {
         setReloadCounter((prev) => prev + 1);
     }, []);
 
     useEffect(() => {
-        if (!isSchoolSession || !canReadReports) {
+        activeOwnerRef.current = ownerKey;
+        return () => {
+            requestVersionRef.current += 1;
+        };
+    }, [ownerKey]);
+
+    useEffect(() => {
+        const currentVersion = ++requestVersionRef.current;
+        if (!identity || !user || !ownerKey || !requestKey) {
             return;
         }
 
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = ownerKey;
         const abortController = new AbortController();
-        const cycleKey = `summary:${reloadCounter}`;
 
-        getFinancialReportSummary(tenantId, user, abortController.signal)
+        getFinancialReportSummary(identity.tenantId, user, abortController.signal)
             .then((data) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setSummary(data);
-                setError(null);
-                setIsBackendUnavailable(false);
-                setSettledKey(cycleKey);
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeOwnerRef.current,
+                        capturedOwner,
+                        requestVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setSummaryState({
+                    ownerKey: capturedOwner,
+                    requestKey,
+                    summary: data,
+                    error: null,
+                    isBackendUnavailable: false,
+                });
             })
             .catch((err: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
                 if (err instanceof ApiError && err.isCancellation) return;
-
-                setSummary(null);
-                if (isFinanceBackendUnavailableError(err)) {
-                    setIsBackendUnavailable(true);
-                    setError(
-                        'Financial summary endpoint (/finance/reports/summary) is pending backend implementation.'
-                    );
-                } else {
-                    setIsBackendUnavailable(false);
-                    setError(
-                        formatFinanceOperationError(
-                            err,
-                            'Unable to load financial summary.'
-                        )
-                    );
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeOwnerRef.current,
+                        capturedOwner,
+                        requestVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
                 }
-                setSettledKey(cycleKey);
+
+                const backendUnavailable = isFinanceBackendUnavailableError(err);
+                setSummaryState({
+                    ownerKey: capturedOwner,
+                    requestKey,
+                    summary: null,
+                    isBackendUnavailable: backendUnavailable,
+                    error: backendUnavailable
+                        ? 'Financial summary endpoint (/finance/reports/summary) is pending backend implementation.'
+                        : formatFinanceOperationError(
+                              err,
+                              'Unable to load financial summary.'
+                          ),
+                });
             });
 
         return () => {
             abortController.abort();
         };
-    }, [isSchoolSession, canReadReports, tenantId, user, reloadCounter]);
+    }, [identity, user, ownerKey, requestKey]);
+
+    const isOwned = Boolean(ownerKey) && summaryState.ownerKey === ownerKey;
 
     return {
-        summary: canReadReports ? summary : null,
+        summary: isOwned ? summaryState.summary : null,
         isLoading,
-        error: canReadReports ? error : null,
-        isBackendUnavailable: canReadReports ? isBackendUnavailable : false,
+        error: isOwned ? summaryState.error : null,
+        isBackendUnavailable: isOwned ? summaryState.isBackendUnavailable : false,
         canReadReports,
         canAccessFinance,
         reload,

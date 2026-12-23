@@ -1,71 +1,66 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError } from '../../../services/api/api-error';
+import { useCallback } from 'react';
+import {
+    ALL_PLATFORM_PERMISSIONS,
+    PLATFORM_PERMISSIONS,
+} from '../../../constants/permissions';
 import {
     getPlatformDashboardSummary,
     isPlatformDashboardBackendUnavailableError,
 } from '../services/platform-dashboard-service';
 import type { PlatformDashboardSummary } from '../types/platform-dashboard.types';
+import {
+    useScopedPlatformQuery,
+    type PlatformOwnerScopeOptions,
+} from '../utils/platform-owner-scope';
 
 export interface PlatformDashboardFetchError {
     message: string;
     isBackendUnavailable: boolean;
 }
 
-export function usePlatformDashboardSummary(enabled: boolean) {
-    const [summary, setSummary] = useState<PlatformDashboardSummary | null>(null);
-    const [error, setError] = useState<PlatformDashboardFetchError | null>(null);
-    const [reloadCounter, setReloadCounter] = useState(0);
-    const [settledKey, setSettledKey] = useState<string | null>(null);
+const DASHBOARD_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'dashboard-summary',
+    requiredPermissions: [
+        PLATFORM_PERMISSIONS.TENANTS_MANAGE,
+        PLATFORM_PERMISSIONS.DOMAINS_MANAGE,
+        PLATFORM_PERMISSIONS.ONBOARDING_MANAGE,
+        PLATFORM_PERMISSIONS.ADMINS_MANAGE,
+    ],
+    requirement: 'any',
+    scopePermissions: ALL_PLATFORM_PERMISSIONS,
+};
 
-    const requestVersionRef = useRef(0);
-    const currentFetchKey = enabled ? `enabled:${reloadCounter}` : 'disabled';
-    const isLoading = enabled && settledKey !== currentFetchKey;
-
-    useEffect(() => {
-        if (!enabled) return;
-
-        const cycleKey = `enabled:${reloadCounter}`;
-        const currentVersion = ++requestVersionRef.current;
-        const controller = new AbortController();
-
-        getPlatformDashboardSummary(controller.signal)
-            .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setSummary(response.summary);
-                setError(null);
-                setSettledKey(cycleKey);
-            })
-            .catch((err: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                if (err instanceof ApiError && err.isCancellation) return;
-
-                setSummary(null);
-                setError({
-                    isBackendUnavailable: isPlatformDashboardBackendUnavailableError(err),
-                    message:
-                        err instanceof Error && err.message
-                            ? err.message
-                            : 'Unable to load platform dashboard summary.',
-                });
-                setSettledKey(cycleKey);
-            });
-
-        return () => {
-            controller.abort();
-        };
-    }, [enabled, reloadCounter]);
-
-    const reloadSummary = useCallback(() => {
-        if (!enabled) return;
-        setError(null);
-        setReloadCounter((prev) => prev + 1);
-    }, [enabled]);
-
+function mapDashboardError(err: unknown): PlatformDashboardFetchError {
     return {
-        summary: enabled ? summary : null,
-        isLoading,
-        error: enabled ? error : null,
-        reloadSummary,
+        isBackendUnavailable: isPlatformDashboardBackendUnavailableError(err),
+        message:
+            err instanceof Error && err.message
+                ? err.message
+                : 'Unable to load platform dashboard summary.',
     };
 }
 
+export function usePlatformDashboardSummary(enabled: boolean) {
+    const fetcher = useCallback(
+        (signal: AbortSignal) => getPlatformDashboardSummary(signal).then((r) => r.summary),
+        []
+    );
+
+    const { data, error, isLoading, reload } = useScopedPlatformQuery<
+        PlatformDashboardSummary | null,
+        PlatformDashboardFetchError
+    >({
+        scope: DASHBOARD_OWNER_SCOPE,
+        enabled,
+        initialData: null,
+        fetcher,
+        mapError: mapDashboardError,
+    });
+
+    return {
+        summary: data,
+        isLoading,
+        error,
+        reloadSummary: reload,
+    };
+}

@@ -2,9 +2,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DashboardEmptyState } from '../../../components/Dashboards/DashboardEmptyState';
 import { DashboardOverviewCard } from '../../../components/Dashboards/DashboardOverviewCard';
 import { DashboardPageHeader } from '../../../components/Dashboards/DashboardPageHeader';
-import { ALL_PLATFORM_PERMISSIONS } from '../../../constants/permissions';
+import { ALL_PLATFORM_PERMISSIONS, PLATFORM_PERMISSIONS } from '../../../constants/permissions';
 import { useAuth } from '../../../hooks/useAuth';
 import { usePermissions } from '../../../hooks/usePermissions';
+import {
+    isPlatformRequestCancellation,
+    shouldCommitScopedPlatformResponse,
+    usePlatformOwnerKey,
+    type PlatformOwnerScopeOptions,
+} from '../utils/platform-owner-scope';
 import { AdminDetailModal } from '../components/AdminDetailModal';
 import {
     AdminAccountStatusBadge,
@@ -32,17 +38,55 @@ interface FetchErrorState {
 
 type AdminFilterMode = 'ALL' | 'ACTIVE' | 'INACTIVE' | 'SUPER_ADMIN' | 'INVITED_ADMIN';
 
+const EMPTY_ADMINS: PlatformAdminAccount[] = [];
+const EMPTY_INVITATIONS: PlatformAdminInvitation[] = [];
+
+const ADMINISTRATORS_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'platform-administrators',
+    requiredPermissions: [PLATFORM_PERMISSIONS.ADMINS_MANAGE],
+};
+
+interface ScopedAdminsStreamState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    commitVersion: number;
+    admins: PlatformAdminAccount[];
+    adminsError: FetchErrorState | null;
+}
+
+interface ScopedInvitationsStreamState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    commitVersion: number;
+    invitations: PlatformAdminInvitation[];
+    invitationsError: FetchErrorState | null;
+}
+
+const EMPTY_ADMINS_STATE: ScopedAdminsStreamState = {
+    ownerKey: null,
+    requestKey: null,
+    commitVersion: 0,
+    admins: EMPTY_ADMINS,
+    adminsError: null,
+};
+
+const EMPTY_INVITATIONS_STATE: ScopedInvitationsStreamState = {
+    ownerKey: null,
+    requestKey: null,
+    commitVersion: 0,
+    invitations: EMPTY_INVITATIONS,
+    invitationsError: null,
+};
+
 export const AdministratorsPage: React.FC = () => {
     const { user } = useAuth();
     const { isPlatformSuperAdmin, canManageAdminRestrictions } = usePermissions();
+    const ownerKey = usePlatformOwnerKey(ADMINISTRATORS_OWNER_SCOPE);
 
-    const [admins, setAdmins] = useState<PlatformAdminAccount[]>([]);
-    const [adminsLoading, setAdminsLoading] = useState(true);
-    const [adminsError, setAdminsError] = useState<FetchErrorState | null>(null);
-
-    const [invitations, setInvitations] = useState<PlatformAdminInvitation[]>([]);
-    const [invitationsLoading, setInvitationsLoading] = useState(true);
-    const [invitationsError, setInvitationsError] = useState<FetchErrorState | null>(null);
+    const [adminsState, setAdminsState] = useState<ScopedAdminsStreamState>(EMPTY_ADMINS_STATE);
+    const [invitationsState, setInvitationsState] = useState<ScopedInvitationsStreamState>(
+        EMPTY_INVITATIONS_STATE
+    );
 
     const [searchText, setSearchText] = useState('');
     const [filterMode, setFilterMode] = useState<AdminFilterMode>('ALL');
@@ -56,59 +100,251 @@ export const AdministratorsPage: React.FC = () => {
     const [revokingId, setRevokingId] = useState<string | null>(null);
     const [revokeError, setRevokeError] = useState<string | null>(null);
 
-    const requestVersionRef = useRef(0);
+    const activeOwnerRef = useRef<string | null>(ownerKey);
+    const adminsVersionRef = useRef(0);
+    const invitationsVersionRef = useRef(0);
+    const isMountedRef = useRef(true);
     const isRevokingRef = useRef(false);
 
     useEffect(() => {
-        const currentVersion = ++requestVersionRef.current;
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
 
-        Promise.allSettled([listPlatformAdmins(), listPlatformAdminInvitations()])
-            .then(([adminsResult, invitationsResult]) => {
-                if (currentVersion !== requestVersionRef.current) return;
+    const requestKey = ownerKey ? `${ownerKey}::${reloadCounter}` : null;
 
-                if (adminsResult.status === 'fulfilled') {
-                    setAdmins(adminsResult.value);
-                    setAdminsError(null);
-                } else {
-                    const err: unknown = adminsResult.reason;
-                    setAdmins([]);
-                    setAdminsError({
+    useEffect(() => {
+        activeOwnerRef.current = ownerKey;
+        const leavingOwnerKey = ownerKey;
+
+        return () => {
+            const leavingAdminsVersion = adminsVersionRef.current;
+            const leavingInvitationsVersion = invitationsVersionRef.current;
+            if (activeOwnerRef.current === leavingOwnerKey) {
+                activeOwnerRef.current = null;
+            }
+            adminsVersionRef.current += 1;
+            invitationsVersionRef.current += 1;
+
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    if (!isMountedRef.current) return;
+                    setAdminsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey &&
+                        prev.commitVersion <= leavingAdminsVersion
+                            ? EMPTY_ADMINS_STATE
+                            : prev
+                    );
+                    setInvitationsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey &&
+                        prev.commitVersion <= leavingInvitationsVersion
+                            ? EMPTY_INVITATIONS_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [ownerKey]);
+
+    // Independent stream 1: Platform Administrators directory
+    useEffect(() => {
+        if (!requestKey || !ownerKey) return;
+
+        const controller = new AbortController();
+        const capturedOwnerKey = ownerKey;
+        const capturedRequestKey = requestKey;
+        const currentVersion = ++adminsVersionRef.current;
+
+        listPlatformAdmins(controller.signal)
+            .then((items) => {
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        adminsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setAdminsState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    admins: items,
+                    adminsError: null,
+                });
+            })
+            .catch((err: unknown) => {
+                if (isPlatformRequestCancellation(err, controller.signal)) {
+                    if (
+                        !controller.signal.aborted &&
+                        shouldCommitScopedPlatformResponse(
+                            activeOwnerRef.current,
+                            capturedOwnerKey,
+                            adminsVersionRef.current,
+                            currentVersion,
+                            false
+                        )
+                    ) {
+                        setAdminsState((prev) =>
+                            prev.ownerKey === capturedOwnerKey
+                                ? { ...prev, requestKey: capturedRequestKey }
+                                : {
+                                      ...EMPTY_ADMINS_STATE,
+                                      ownerKey: capturedOwnerKey,
+                                      requestKey: capturedRequestKey,
+                                      commitVersion: currentVersion,
+                                  }
+                        );
+                    }
+                    return;
+                }
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        adminsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setAdminsState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    admins: EMPTY_ADMINS,
+                    adminsError: {
                         isBackendUnavailable: isPlatformAdminBackendUnavailableError(err),
                         message:
                             err instanceof Error && err.message
                                 ? err.message
                                 : 'Unable to load platform administrators.',
-                    });
-                }
+                    },
+                });
+            });
 
-                if (invitationsResult.status === 'fulfilled') {
-                    setInvitations(invitationsResult.value);
-                    setInvitationsError(null);
-                } else {
-                    const err: unknown = invitationsResult.reason;
-                    setInvitations([]);
-                    setInvitationsError({
+        return () => {
+            controller.abort();
+        };
+    }, [requestKey, ownerKey]);
+
+    // Independent stream 2: Platform Admin invitations directory
+    useEffect(() => {
+        if (!requestKey || !ownerKey) return;
+
+        const controller = new AbortController();
+        const capturedOwnerKey = ownerKey;
+        const capturedRequestKey = requestKey;
+        const currentVersion = ++invitationsVersionRef.current;
+
+        listPlatformAdminInvitations(controller.signal)
+            .then((items) => {
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        invitationsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setInvitationsState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    invitations: items,
+                    invitationsError: null,
+                });
+            })
+            .catch((err: unknown) => {
+                if (isPlatformRequestCancellation(err, controller.signal)) {
+                    if (
+                        !controller.signal.aborted &&
+                        shouldCommitScopedPlatformResponse(
+                            activeOwnerRef.current,
+                            capturedOwnerKey,
+                            invitationsVersionRef.current,
+                            currentVersion,
+                            false
+                        )
+                    ) {
+                        setInvitationsState((prev) =>
+                            prev.ownerKey === capturedOwnerKey
+                                ? { ...prev, requestKey: capturedRequestKey }
+                                : {
+                                      ...EMPTY_INVITATIONS_STATE,
+                                      ownerKey: capturedOwnerKey,
+                                      requestKey: capturedRequestKey,
+                                      commitVersion: currentVersion,
+                                  }
+                        );
+                    }
+                    return;
+                }
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        invitationsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setInvitationsState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    invitations: EMPTY_INVITATIONS,
+                    invitationsError: {
                         isBackendUnavailable: isPlatformAdminBackendUnavailableError(err),
                         message:
                             err instanceof Error && err.message
                                 ? err.message
                                 : 'Unable to load administrator invitations.',
-                    });
-                }
-            })
-            .finally(() => {
-                if (currentVersion === requestVersionRef.current) {
-                    setAdminsLoading(false);
-                    setInvitationsLoading(false);
-                }
+                    },
+                });
             });
-    }, [reloadCounter]);
+
+        return () => {
+            controller.abort();
+        };
+    }, [requestKey, ownerKey]);
+
+    const isAdminsOwnerMatch = Boolean(ownerKey && adminsState.ownerKey === ownerKey);
+    const admins = isAdminsOwnerMatch ? adminsState.admins : EMPTY_ADMINS;
+    const adminsError = isAdminsOwnerMatch ? adminsState.adminsError : null;
+    const adminsLoading =
+        Boolean(requestKey) && !(isAdminsOwnerMatch && adminsState.requestKey === requestKey);
+
+    const isInvitationsOwnerMatch = Boolean(ownerKey && invitationsState.ownerKey === ownerKey);
+    const invitations = isInvitationsOwnerMatch
+        ? invitationsState.invitations
+        : EMPTY_INVITATIONS;
+    const invitationsError = isInvitationsOwnerMatch ? invitationsState.invitationsError : null;
+    const invitationsLoading =
+        Boolean(requestKey) &&
+        !(isInvitationsOwnerMatch && invitationsState.requestKey === requestKey);
 
     const triggerReload = useCallback(() => {
-        setAdminsLoading(true);
-        setInvitationsLoading(true);
-        setAdminsError(null);
-        setInvitationsError(null);
+        const currentOwner = activeOwnerRef.current;
+        if (!currentOwner) return;
+
+        setAdminsState((prev) =>
+            prev.ownerKey === currentOwner ? { ...prev, adminsError: null } : prev
+        );
+        setInvitationsState((prev) =>
+            prev.ownerKey === currentOwner ? { ...prev, invitationsError: null } : prev
+        );
         setConfirmRevokeId(null);
         setRevokeError(null);
         setReloadCounter((count) => count + 1);
@@ -140,8 +376,18 @@ export const AdministratorsPage: React.FC = () => {
     };
 
     const handleAdminUpdated = (updatedAdmin: PlatformAdminAccount, notice?: string) => {
-        setAdmins((prev) =>
-            prev.map((item) => (item.id === updatedAdmin.id ? updatedAdmin : item))
+        const currentOwner = activeOwnerRef.current;
+        if (!currentOwner) return;
+
+        setAdminsState((prev) =>
+            prev.ownerKey === currentOwner
+                ? {
+                      ...prev,
+                      admins: prev.admins.map((item) =>
+                          item.id === updatedAdmin.id ? updatedAdmin : item
+                      ),
+                  }
+                : prev
         );
         setSelectedAdmin(updatedAdmin);
         if (notice) {

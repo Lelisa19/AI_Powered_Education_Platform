@@ -46,6 +46,12 @@ export interface PaymentStudentSummary {
     studentCode?: string | null;
 }
 
+export type ReceiptMimeType =
+    | 'image/jpeg'
+    | 'image/png'
+    | 'image/webp'
+    | 'application/pdf';
+
 /**
  * Metadata representing uploaded payment receipt evidence.
  * Does not expose internal file storage paths or permanent public access tokens.
@@ -59,6 +65,25 @@ export interface PaymentReceipt {
     evidenceReference: string; // Tenant-scoped evidence identifier or temporary signed URL
     uploadedAt: string;
 }
+
+/**
+ * Authorized receipt access payload returned by `GET /finance/payments/:id/receipt`.
+ * Supports either a temporary HTTPS signed URL or an authorized binary blob stream.
+ */
+export type RetrievedPaymentReceipt =
+    | {
+          kind: 'signed-url';
+          url: string;
+          mimeType: ReceiptMimeType;
+          fileName: string;
+          expiresAt?: string | null;
+      }
+    | {
+          kind: 'blob';
+          blob: Blob;
+          mimeType: ReceiptMimeType;
+          fileName: string;
+      };
 
 /**
  * Audit information captured when an Accountant verifies or rejects a payment.
@@ -163,8 +188,12 @@ export interface FeeAssignment {
  * Strict business rule:
  * Outstanding Balance = Total Assigned Fees - Total Verified Payments.
  * Pending verification payments must never reduce the outstanding balance.
+ *
+ * Backend responses MUST return `tenantId` matching the active authenticated school session.
+ * Optional on the TypeScript interface to preserve compatibility with client-side helpers.
  */
 export interface StudentBalanceSummary {
+    tenantId?: string;
     studentId: string;
     student?: PaymentStudentSummary | null;
     currency: string;
@@ -190,6 +219,48 @@ export interface PaymentVerificationRequest {
     paymentId: string;
     decision: PaymentVerificationDecision;
     note?: string | null; // Optional for APPROVE, required for REJECT
+}
+
+/**
+ * Form state values for the Accountant payment creation workflow.
+ */
+export interface CreatePaymentFormValues {
+    studentId: string;
+    feeAssignmentId: string;
+    amount: string;
+    paymentMethod: PaymentMethod;
+    paymentDate: string; // YYYY-MM-DD
+    transactionReference: string;
+    notes: string;
+}
+
+export type CreatePaymentFieldName = keyof CreatePaymentFormValues | 'receiptFile';
+
+export type CreatePaymentFieldErrors = Partial<Record<CreatePaymentFieldName, string>>;
+
+/**
+ * Strict payload sent to `POST /finance/payments`.
+ * Intentionally excludes tenant claims, verification status, and enrollment mutations:
+ * tenant isolation and initial PENDING_VERIFICATION lifecycle are backend-enforced.
+ */
+export interface CreatePaymentRequest {
+    studentId: string;
+    feeAssignmentId?: string | null;
+    amount: number;
+    currency: string;
+    paymentMethod: PaymentMethod;
+    paymentDate: string; // YYYY-MM-DD
+    transactionReference?: string | null;
+    notes?: string | null;
+}
+
+/**
+ * Server response after recording a new student payment.
+ */
+export interface CreatePaymentResponse {
+    payment: PaymentRecord;
+    balanceSummary?: StudentBalanceSummary | null;
+    message?: string;
 }
 
 /**
@@ -259,8 +330,12 @@ export interface StudentBalanceListResponse {
 
 /**
  * High-level school financial aggregation metrics for Accountant overview.
+ *
+ * Backend responses MUST return `tenantId` matching the active authenticated school session.
+ * Optional on the TypeScript interface to avoid breaking existing UI consumers.
  */
 export interface FinancialReportSummary {
+    tenantId?: string;
     currency: string;
     totalCollectedVerified: number;
     totalPendingVerification: number;

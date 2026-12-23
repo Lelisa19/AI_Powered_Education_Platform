@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTenantContext } from '../../../app/providers/TenantProvider';
 import { PERMISSIONS } from '../../../constants/permissions';
 import { useAuth } from '../../../hooks/useAuth';
@@ -10,6 +10,11 @@ import {
     isFinanceBackendUnavailableError,
 } from '../services/accountant-service';
 import type { FinancialReportSummary } from '../types/accountant.types';
+import {
+    deriveFinanceOwnerKey,
+    deriveSchoolFinanceIdentity,
+    shouldCommitScopedFinanceResponse,
+} from '../utils/finance-owner-scope';
 
 export interface DateRangeFilter {
     startDate: string;
@@ -39,6 +44,25 @@ export interface UseFinancialReportsResult {
     canExportReports: boolean;
 }
 
+interface FinancialReportState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    summary: FinancialReportSummary | null;
+    error: string | null;
+    isBackendUnavailable: boolean;
+}
+
+interface ScopedDateRangeFilterState {
+    ownerKey: string | null;
+    dateRange: DateRangeFilter;
+    validationError: string | null;
+}
+
+const EMPTY_DATE_RANGE: DateRangeFilter = {
+    startDate: '',
+    endDate: '',
+};
+
 export function useFinancialReports(): UseFinancialReportsResult {
     const { user } = useAuth();
     const { tenantId, classification } = useTenantContext();
@@ -47,32 +71,42 @@ export function useFinancialReports(): UseFinancialReportsResult {
     const canReadReports = hasPermission(PERMISSIONS.REPORTS.READ);
     const canExportReports = hasPermission(PERMISSIONS.REPORTS.EXPORT);
 
-    const isSchoolPortal =
-        user?.accountType === 'SCHOOL' &&
-        classification === 'SCHOOL' &&
-        Boolean(tenantId) &&
-        user.tenantId === tenantId;
+    const identity = useMemo(
+        () => deriveSchoolFinanceIdentity(user, tenantId, classification),
+        [classification, tenantId, user]
+    );
+    const ownerKey = deriveFinanceOwnerKey(
+        identity,
+        canReadReports,
+        PERMISSIONS.REPORTS.READ
+    );
 
-    const [summary, setSummary] = useState<FinancialReportSummary | null>(null);
-    const [error, setError] = useState<string | null>(null);
-    const [isBackendUnavailable, setIsBackendUnavailable] = useState(false);
-    const [settledKey, setSettledKey] = useState<string | null>(null);
-
-    const [dateRange, setDateRangeState] = useState<DateRangeFilter>({
-        startDate: '',
-        endDate: '',
+    const [reportState, setReportState] = useState<FinancialReportState>({
+        ownerKey: null,
+        requestKey: null,
+        summary: null,
+        error: null,
+        isBackendUnavailable: false,
     });
-    const [validationError, setValidationError] = useState<string | null>(null);
+    const [filterState, setFilterState] = useState<ScopedDateRangeFilterState>({
+        ownerKey: null,
+        dateRange: EMPTY_DATE_RANGE,
+        validationError: null,
+    });
 
     const [reloadCounter, setReloadCounter] = useState(0);
+    const activeOwnerRef = useRef<string | null>(ownerKey);
     const requestVersionRef = useRef(0);
 
-    const currentKey =
-        isSchoolPortal && canReadReports
-            ? `report:${reloadCounter}:${dateRange.startDate}:${dateRange.endDate}`
-            : 'report:disabled';
+    const isFilterOwned = Boolean(ownerKey) && filterState.ownerKey === ownerKey;
+    const dateRange = isFilterOwned ? filterState.dateRange : EMPTY_DATE_RANGE;
+    const validationError = isFilterOwned ? filterState.validationError : null;
 
-    const isLoading = isSchoolPortal && canReadReports && settledKey !== currentKey;
+    const requestKey = ownerKey
+        ? `${ownerKey}|${reloadCounter}|${dateRange.startDate}|${dateRange.endDate}`
+        : null;
+
+    const isLoading = Boolean(requestKey && reportState.requestKey !== requestKey);
 
     const hasActiveDateFilter = Boolean(dateRange.startDate || dateRange.endDate);
 
@@ -88,38 +122,57 @@ export function useFinancialReports(): UseFinancialReportsResult {
         setReloadCounter((prev) => prev + 1);
     }, []);
 
-    const setDateRange = useCallback((startDate: string, endDate: string) => {
-        const cleanStart = startDate.trim();
-        const cleanEnd = endDate.trim();
+    const setDateRange = useCallback(
+        (startDate: string, endDate: string) => {
+            if (!ownerKey) return;
+            const cleanStart = startDate.trim();
+            const cleanEnd = endDate.trim();
 
-        if (cleanStart && cleanEnd && cleanStart > cleanEnd) {
-            setValidationError('Start date must be on or before end date.');
-            return;
-        }
+            if (cleanStart && cleanEnd && cleanStart > cleanEnd) {
+                setFilterState((prev) => ({
+                    ownerKey,
+                    dateRange: prev.ownerKey === ownerKey ? prev.dateRange : EMPTY_DATE_RANGE,
+                    validationError: 'Start date must be on or before end date.',
+                }));
+                return;
+            }
 
-        setValidationError(null);
-        setDateRangeState({
-            startDate: cleanStart,
-            endDate: cleanEnd,
-        });
-    }, []);
+            setFilterState({
+                ownerKey,
+                dateRange: {
+                    startDate: cleanStart,
+                    endDate: cleanEnd,
+                },
+                validationError: null,
+            });
+        },
+        [ownerKey]
+    );
 
     const resetDateRange = useCallback(() => {
-        setValidationError(null);
-        setDateRangeState({
-            startDate: '',
-            endDate: '',
+        if (!ownerKey) return;
+        setFilterState({
+            ownerKey,
+            dateRange: EMPTY_DATE_RANGE,
+            validationError: null,
         });
-    }, []);
+    }, [ownerKey]);
 
     useEffect(() => {
-        if (!isSchoolPortal || !canReadReports) {
+        activeOwnerRef.current = ownerKey;
+        return () => {
+            requestVersionRef.current += 1;
+        };
+    }, [ownerKey]);
+
+    useEffect(() => {
+        const currentVersion = ++requestVersionRef.current;
+        if (!identity || !user || !ownerKey || !requestKey) {
             return;
         }
 
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = ownerKey;
         const abortController = new AbortController();
-        const cycleKey = `report:${reloadCounter}:${dateRange.startDate}:${dateRange.endDate}`;
 
         const queryParams = hasActiveDateFilter
             ? {
@@ -128,53 +181,81 @@ export function useFinancialReports(): UseFinancialReportsResult {
               }
             : undefined;
 
-        getFinancialReportSummary(tenantId, user, abortController.signal, queryParams)
+        getFinancialReportSummary(
+            identity.tenantId,
+            user,
+            abortController.signal,
+            queryParams
+        )
             .then((data) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setSummary(data);
-                setError(null);
-                setIsBackendUnavailable(false);
-                setSettledKey(cycleKey);
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeOwnerRef.current,
+                        capturedOwner,
+                        requestVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setReportState({
+                    ownerKey: capturedOwner,
+                    requestKey,
+                    summary: data,
+                    error: null,
+                    isBackendUnavailable: false,
+                });
             })
             .catch((err: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
                 if (err instanceof ApiError && err.isCancellation) return;
-
-                setSummary(null);
-                if (isFinanceBackendUnavailableError(err)) {
-                    setIsBackendUnavailable(true);
-                    setError(null);
-                } else {
-                    setIsBackendUnavailable(false);
-                    setError(
-                        formatFinanceOperationError(
-                            err,
-                            'Failed to load financial report summary.'
-                        )
-                    );
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeOwnerRef.current,
+                        capturedOwner,
+                        requestVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
                 }
-                setSettledKey(cycleKey);
+
+                const backendUnavailable = isFinanceBackendUnavailableError(err);
+                setReportState({
+                    ownerKey: capturedOwner,
+                    requestKey,
+                    summary: null,
+                    isBackendUnavailable: backendUnavailable,
+                    error: backendUnavailable
+                        ? null
+                        : formatFinanceOperationError(
+                              err,
+                              'Failed to load financial report summary.'
+                          ),
+                });
             });
 
         return () => {
             abortController.abort();
         };
     }, [
-        isSchoolPortal,
-        canReadReports,
-        tenantId,
+        identity,
         user,
+        ownerKey,
+        requestKey,
         dateRange.startDate,
         dateRange.endDate,
         hasActiveDateFilter,
-        reloadCounter,
     ]);
 
+    const isOwned = Boolean(ownerKey) && reportState.ownerKey === ownerKey;
+
     return {
-        summary,
+        summary: isOwned ? reportState.summary : null,
         isLoading,
-        error,
-        isBackendUnavailable,
+        error: isOwned ? reportState.error : null,
+        isBackendUnavailable: isOwned ? reportState.isBackendUnavailable : false,
         dateRange,
         validationError,
         setDateRange,

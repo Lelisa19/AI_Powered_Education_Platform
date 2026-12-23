@@ -9,6 +9,7 @@ import {
     type SchoolAuthenticatedUser,
     type SchoolRole,
 } from '../../../types/auth';
+import type { StudentAccountStatus } from '../../students/types/student-management.types';
 
 export const DEV_SCHOOL_SESSION_STORAGE_KEY = 'eduplatform.dev.school_admin_account_id';
 export const DEV_SCHOOL_TENANT_ID = 'dev-school-tenant-001';
@@ -22,6 +23,7 @@ export interface DevSchoolAdminFixture {
     readonly tenantId: string;
     readonly roles: readonly SchoolRole[];
     readonly permissions: readonly PermissionKey[];
+    readonly status?: StudentAccountStatus;
     readonly label: string;
     readonly description: string;
 }
@@ -85,9 +87,59 @@ export const DEV_SCHOOL_ACCOUNTANT_FIXTURE: DevSchoolAdminFixture = {
     description: 'School financial management, payment verification, student balances, and financial reporting.',
 };
 
+const TEACHER_DEV_PERMISSIONS = [
+    'courses.read',
+    'courses.update',
+    'programs.read',
+    'students.read',
+    'attendance.read',
+    'attendance.create',
+    'attendance.update',
+    'assignments.read',
+    'assignments.create',
+    'assignments.update',
+    'assignments.grade',
+    'assessments.read',
+    'assessments.create',
+    'assessments.update',
+    'assessments.grade',
+    'announcements.read',
+    'announcements.create',
+    'announcements.publish',
+] as const;
+
+export const DEV_SCHOOL_TEACHER_FIXTURE: DevSchoolAdminFixture = {
+    id: 'dev-school-teacher',
+    email: 'teacher@school.local.test',
+    password: 'LocalTeacher2026!',
+    firstName: 'School',
+    lastName: 'Teacher',
+    tenantId: DEV_SCHOOL_TENANT_ID,
+    roles: ['TEACHER'],
+    permissions: TEACHER_DEV_PERMISSIONS,
+    label: 'Teacher',
+    description: 'Assigned classes, rosters, coursework assignments, attendance, assessments, and class announcements.',
+};
+
+export const DEV_SCHOOL_STUDENT_FIXTURE: DevSchoolAdminFixture = {
+    id: 'dev-school-student',
+    email: 'student@school.local.test',
+    password: 'LocalStudent2026!',
+    firstName: 'School',
+    lastName: 'Student',
+    tenantId: DEV_SCHOOL_TENANT_ID,
+    roles: ['STUDENT'],
+    permissions: [],
+    status: 'ACTIVE',
+    label: 'Student',
+    description: 'Active student access for Student Portal foundation verification (no staff or financial management permissions).',
+};
+
 export const ALL_DEV_SCHOOL_FIXTURES: readonly DevSchoolAdminFixture[] = [
     ...DEV_SCHOOL_ADMIN_FIXTURES,
     DEV_SCHOOL_ACCOUNTANT_FIXTURE,
+    DEV_SCHOOL_TEACHER_FIXTURE,
+    DEV_SCHOOL_STUDENT_FIXTURE,
 ];
 
 function assertDevelopmentMode(): void {
@@ -106,6 +158,7 @@ function buildValidatedProfile(fixture: DevSchoolAdminFixture): SchoolAuthentica
         tenantId: fixture.tenantId,
         roles: [...fixture.roles],
         permissions: [...fixture.permissions],
+        ...(fixture.status !== undefined ? { status: fixture.status } : {}),
     });
 
     if (parsed.accountType !== 'SCHOOL') {

@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
+import { useTenantContext } from '../../../app/providers/TenantProvider';
+import { useAuth } from '../../../hooks/useAuth';
 import { ApiError } from '../../../services/api/api-error';
+import {
+    deriveSchoolOwnerKey,
+    deriveVerifiedSchoolOwnerIdentity,
+    shouldCommitScopedOwnerResponse,
+} from '../../../utils/school-owner-scope';
 import {
     compareIsoDates,
     evaluateAcademicYearDeleteEligibility,
@@ -78,6 +86,37 @@ export interface AcademicMutationError {
     error: unknown;
 }
 
+/**
+ * Owner-scoped stream state. `ownerKey` records which verified tenant/user (and
+ * permission scope) the stored payload belongs to, so a stale payload can never be
+ * surfaced once the active owner changes.
+ */
+interface ScopedAcademicCollectionState<TItem> {
+    ownerKey: string | null;
+    requestKey: string | null;
+    items: TItem[];
+    error: AcademicFetchError | null;
+}
+
+interface ScopedAcademicValueState<TValue> {
+    ownerKey: string | null;
+    value: TValue;
+}
+
+interface ScopedAcademicMutationState {
+    ownerKey: string | null;
+    isMutating: boolean;
+    notice: string | null;
+    error: AcademicMutationError | null;
+}
+
+const EMPTY_ACADEMIC_MUTATION_STATE: ScopedAcademicMutationState = {
+    ownerKey: null,
+    isMutating: false,
+    notice: null,
+    error: null,
+};
+
 function toFetchError(error: unknown, fallbackMessage: string): AcademicFetchError {
     return {
         isBackendUnavailable: isAcademicBackendUnavailableError(error),
@@ -93,6 +132,27 @@ function toMutationError(error: unknown, fallbackMessage: string): AcademicMutat
     };
 }
 
+/**
+ * Guards a mutation's post-await state commits so a completed mutation can only
+ * update hook state while the captured owner is still the active owner and no
+ * newer request version has superseded the captured one.
+ */
+function canCommitScopedMutation(
+    activeOwnerKey: string | null,
+    capturedOwnerKey: string | null,
+    latestVersion: number,
+    capturedVersion: number
+): boolean {
+    if (!capturedOwnerKey) return false;
+    return shouldCommitScopedOwnerResponse(
+        activeOwnerKey,
+        capturedOwnerKey,
+        latestVersion,
+        capturedVersion,
+        false
+    );
+}
+
 export function useAcademicStructure(options: {
     tenantId: string | null;
     enabled: boolean;
@@ -100,73 +160,222 @@ export function useAcademicStructure(options: {
 }) {
     const { tenantId, enabled, permissions } = options;
 
+    const { user } = useAuth();
+    const { classification } = useTenantContext();
+
+    const identity = useMemo(
+        () => deriveVerifiedSchoolOwnerIdentity(user, tenantId, classification),
+        [user, tenantId, classification]
+    );
+    const verifiedTenantId = identity?.tenantId ?? null;
+
+    // Permission-scoped owner keys — one per independent academic-structure stream.
+    // A revoked read permission (or a tenant/user change) deterministically changes
+    // or drops the owner key and hides any prior owner's data.
+    const yearsOwnerKey = deriveSchoolOwnerKey(
+        identity,
+        enabled && permissions.canReadYears,
+        'academic.years'
+    );
+    const termsOwnerKey = deriveSchoolOwnerKey(
+        identity,
+        enabled && permissions.canReadTerms,
+        'academic.terms'
+    );
+    const classesOwnerKey = deriveSchoolOwnerKey(
+        identity,
+        enabled && permissions.canReadClasses,
+        'academic.classes'
+    );
+    const sectionsOwnerKey = deriveSchoolOwnerKey(
+        identity,
+        enabled && permissions.canReadSections,
+        'academic.sections'
+    );
+    const mutationPermissionScope = useMemo(
+        () =>
+            [
+                permissions.canCreateYears ? 'years.c' : '',
+                permissions.canUpdateYears ? 'years.u' : '',
+                permissions.canActivateYears ? 'years.a' : '',
+                permissions.canDeleteYears ? 'years.d' : '',
+                permissions.canCreateTerms ? 'terms.c' : '',
+                permissions.canUpdateTerms ? 'terms.u' : '',
+                permissions.canActivateTerms ? 'terms.a' : '',
+                permissions.canDeleteTerms ? 'terms.d' : '',
+                permissions.canCreateClasses ? 'classes.c' : '',
+                permissions.canUpdateClasses ? 'classes.u' : '',
+                permissions.canDeleteClasses ? 'classes.d' : '',
+                permissions.canCreateSections ? 'sections.c' : '',
+                permissions.canUpdateSections ? 'sections.u' : '',
+                permissions.canDeleteSections ? 'sections.d' : '',
+            ]
+                .filter(Boolean)
+                .join('|') || 'academic.mutations.none',
+        [
+            permissions.canActivateTerms,
+            permissions.canActivateYears,
+            permissions.canCreateClasses,
+            permissions.canCreateSections,
+            permissions.canCreateTerms,
+            permissions.canCreateYears,
+            permissions.canDeleteClasses,
+            permissions.canDeleteSections,
+            permissions.canDeleteTerms,
+            permissions.canDeleteYears,
+            permissions.canUpdateClasses,
+            permissions.canUpdateSections,
+            permissions.canUpdateTerms,
+            permissions.canUpdateYears,
+        ]
+    );
+    const mutationOwnerKey = useMemo(
+        () => deriveSchoolOwnerKey(identity, enabled, mutationPermissionScope),
+        [enabled, identity, mutationPermissionScope]
+    );
+
     // Reload counters
     const [yearsReload, setYearsReload] = useState(0);
     const [termsReload, setTermsReload] = useState(0);
     const [classesReload, setClassesReload] = useState(0);
     const [sectionsReload, setSectionsReload] = useState(0);
 
-    // Collections & fetch states
-    const [academicYears, setAcademicYears] = useState<AcademicYear[]>([]);
-    const [yearsError, setYearsError] = useState<AcademicFetchError | null>(null);
-    const [settledYearsKey, setSettledYearsKey] = useState<string | null>(null);
+    // Owner-scoped collection & fetch states
+    const [yearsState, setYearsState] = useState<ScopedAcademicCollectionState<AcademicYear>>({
+        ownerKey: null,
+        requestKey: null,
+        items: [],
+        error: null,
+    });
+    const [termsState, setTermsState] = useState<ScopedAcademicCollectionState<AcademicTerm>>({
+        ownerKey: null,
+        requestKey: null,
+        items: [],
+        error: null,
+    });
+    const [classesState, setClassesState] = useState<ScopedAcademicCollectionState<AcademicClass>>({
+        ownerKey: null,
+        requestKey: null,
+        items: [],
+        error: null,
+    });
+    const [sectionsState, setSectionsState] = useState<
+        ScopedAcademicCollectionState<AcademicSection>
+    >({
+        ownerKey: null,
+        requestKey: null,
+        items: [],
+        error: null,
+    });
 
-    const [preferredYearId, setPreferredYearId] = useState<string | null>(null);
-    const [terms, setTerms] = useState<AcademicTerm[]>([]);
-    const [termsError, setTermsError] = useState<AcademicFetchError | null>(null);
-    const [settledTermsKey, setSettledTermsKey] = useState<string | null>(null);
+    // Owner-scoped UI selection state
+    const [preferredYearState, setPreferredYearState] = useState<
+        ScopedAcademicValueState<string | null>
+    >({ ownerKey: null, value: null });
+    const [sectionClassFilterState, setSectionClassFilterState] = useState<
+        ScopedAcademicValueState<string>
+    >({ ownerKey: null, value: 'ALL' });
 
-    const [classes, setClasses] = useState<AcademicClass[]>([]);
-    const [classesError, setClassesError] = useState<AcademicFetchError | null>(null);
-    const [settledClassesKey, setSettledClassesKey] = useState<string | null>(null);
-
-    const [sectionClassFilter, setSectionClassFilter] = useState<string>('ALL');
-    const [sections, setSections] = useState<AcademicSection[]>([]);
-    const [sectionsError, setSectionsError] = useState<AcademicFetchError | null>(null);
-    const [settledSectionsKey, setSettledSectionsKey] = useState<string | null>(null);
-
-    // Mutation notice / error state
-    const [isMutating, setIsMutating] = useState(false);
-    const [mutationNotice, setMutationNotice] = useState<string | null>(null);
-    const [mutationError, setMutationError] = useState<AcademicMutationError | null>(null);
+    // Owner-scoped mutation notice / error state
+    const [mutationState, setMutationState] = useState<ScopedAcademicMutationState>(
+        EMPTY_ACADEMIC_MUTATION_STATE
+    );
 
     const yearsVersionRef = useRef(0);
     const termsVersionRef = useRef(0);
     const classesVersionRef = useRef(0);
     const sectionsVersionRef = useRef(0);
-    const isMutatingRef = useRef(false);
+    const mutationVersionRef = useRef(0);
+    const activeYearsOwnerRef = useRef<string | null>(yearsOwnerKey);
+    const activeTermsOwnerRef = useRef<string | null>(termsOwnerKey);
+    const activeClassesOwnerRef = useRef<string | null>(classesOwnerKey);
+    const activeSectionsOwnerRef = useRef<string | null>(sectionsOwnerKey);
+    const activeMutationOwnerRef = useRef<string | null>(mutationOwnerKey);
+    const inFlightMutationOwnerRef = useRef<string | null>(null);
 
-    // Fetch Academic Years
-    const yearsLoadKey =
-        enabled && tenantId && permissions.canReadYears ? `${tenantId}:${yearsReload}` : null;
+    // Owner-guarded collection setters used by mutations. Each only mutates the
+    // stream while it still belongs to the currently active owner, so a mutation
+    // result (or any external update) can never write into another owner's state.
+    const setYears = useCallback<Dispatch<SetStateAction<AcademicYear[]>>>((updater) => {
+        setYearsState((prev) => {
+            const activeOwner = activeYearsOwnerRef.current;
+            if (!activeOwner || prev.ownerKey !== activeOwner) return prev;
+            const nextItems = typeof updater === 'function' ? updater(prev.items) : updater;
+            return { ...prev, items: nextItems };
+        });
+    }, []);
 
-    useEffect(() => {
-        if (!yearsLoadKey || !tenantId) return;
+    const setTerms = useCallback<Dispatch<SetStateAction<AcademicTerm[]>>>((updater) => {
+        setTermsState((prev) => {
+            const activeOwner = activeTermsOwnerRef.current;
+            if (!activeOwner || prev.ownerKey !== activeOwner) return prev;
+            const nextItems = typeof updater === 'function' ? updater(prev.items) : updater;
+            return { ...prev, items: nextItems };
+        });
+    }, []);
 
-        const controller = new AbortController();
-        const version = ++yearsVersionRef.current;
+    const setClasses = useCallback<Dispatch<SetStateAction<AcademicClass[]>>>((updater) => {
+        setClassesState((prev) => {
+            const activeOwner = activeClassesOwnerRef.current;
+            if (!activeOwner || prev.ownerKey !== activeOwner) return prev;
+            const nextItems = typeof updater === 'function' ? updater(prev.items) : updater;
+            return { ...prev, items: nextItems };
+        });
+    }, []);
 
-        listAcademicYears(tenantId, controller.signal)
-            .then((res) => {
-                if (version !== yearsVersionRef.current) return;
-                setAcademicYears(res.academicYears);
-                setYearsError(null);
-                setSettledYearsKey(yearsLoadKey);
-            })
-            .catch((error: unknown) => {
-                if (version !== yearsVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setAcademicYears([]);
-                setYearsError(toFetchError(error, 'Unable to load academic years.'));
-                setSettledYearsKey(yearsLoadKey);
+    const setSections = useCallback<Dispatch<SetStateAction<AcademicSection[]>>>((updater) => {
+        setSectionsState((prev) => {
+            const activeOwner = activeSectionsOwnerRef.current;
+            if (!activeOwner || prev.ownerKey !== activeOwner) return prev;
+            const nextItems = typeof updater === 'function' ? updater(prev.items) : updater;
+            return { ...prev, items: nextItems };
+        });
+    }, []);
+
+    const setPreferredYearId = useCallback<Dispatch<SetStateAction<string | null>>>(
+        (updater) => {
+            if (!yearsOwnerKey) return;
+            setPreferredYearState((prev) => {
+                const base = prev.ownerKey === yearsOwnerKey ? prev.value : null;
+                const nextValue = typeof updater === 'function' ? updater(base) : updater;
+                return { ownerKey: yearsOwnerKey, value: nextValue };
             });
+        },
+        [yearsOwnerKey]
+    );
 
-        return () => controller.abort();
-    }, [yearsLoadKey, tenantId]);
+    const setSectionClassFilter = useCallback<Dispatch<SetStateAction<string>>>(
+        (updater) => {
+            if (!sectionsOwnerKey) return;
+            setSectionClassFilterState((prev) => {
+                const base = prev.ownerKey === sectionsOwnerKey ? prev.value : 'ALL';
+                const nextValue = typeof updater === 'function' ? updater(base) : updater;
+                return { ownerKey: sectionsOwnerKey, value: nextValue };
+            });
+        },
+        [sectionsOwnerKey]
+    );
+
+    // Ownership flags — synchronously gate every returned field on the active owner key.
+    const isYearsOwned = Boolean(yearsOwnerKey) && yearsState.ownerKey === yearsOwnerKey;
+    const isTermsOwned = Boolean(termsOwnerKey) && termsState.ownerKey === termsOwnerKey;
+    const isClassesOwned = Boolean(classesOwnerKey) && classesState.ownerKey === classesOwnerKey;
+    const isSectionsOwned =
+        Boolean(sectionsOwnerKey) && sectionsState.ownerKey === sectionsOwnerKey;
+
+    const preferredYearId =
+        yearsOwnerKey && preferredYearState.ownerKey === yearsOwnerKey
+            ? preferredYearState.value
+            : null;
+
+    const sectionClassFilter =
+        sectionsOwnerKey && sectionClassFilterState.ownerKey === sectionsOwnerKey
+            ? sectionClassFilterState.value
+            : 'ALL';
 
     const effectiveAcademicYears = useMemo(
-        () => (enabled && permissions.canReadYears ? academicYears : []),
-        [enabled, permissions.canReadYears, academicYears]
+        () => (isYearsOwned ? yearsState.items : []),
+        [isYearsOwned, yearsState.items]
     );
 
     const activeAcademicYear = useMemo(
@@ -187,72 +396,19 @@ export function useAcademicStructure(options: {
         [effectiveAcademicYears, selectedYearId]
     );
 
-    // Fetch Terms for selected Academic Year
-    const termsLoadKey =
-        enabled && tenantId && permissions.canReadTerms && selectedYearId
-            ? `${tenantId}:${selectedYearId}:${termsReload}`
-            : null;
-
-    useEffect(() => {
-        if (!termsLoadKey || !tenantId || !selectedYearId) return;
-
-        const controller = new AbortController();
-        const version = ++termsVersionRef.current;
-
-        listTermsByAcademicYear(selectedYearId, tenantId, controller.signal)
-            .then((res) => {
-                if (version !== termsVersionRef.current) return;
-                setTerms(res.terms);
-                setTermsError(null);
-                setSettledTermsKey(termsLoadKey);
-            })
-            .catch((error: unknown) => {
-                if (version !== termsVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setTerms([]);
-                setTermsError(toFetchError(error, 'Unable to load academic terms.'));
-                setSettledTermsKey(termsLoadKey);
-            });
-
-        return () => controller.abort();
-    }, [termsLoadKey, tenantId, selectedYearId]);
-
-    // Fetch Classes
-    const classesLoadKey =
-        enabled && tenantId && permissions.canReadClasses ? `${tenantId}:${classesReload}` : null;
-
-    useEffect(() => {
-        if (!classesLoadKey || !tenantId) return;
-
-        const controller = new AbortController();
-        const version = ++classesVersionRef.current;
-
-        listClasses(tenantId, controller.signal)
-            .then((res) => {
-                if (version !== classesVersionRef.current) return;
-                setClasses(res.classes);
-                setClassesError(null);
-                setSettledClassesKey(classesLoadKey);
-            })
-            .catch((error: unknown) => {
-                if (version !== classesVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setClasses([]);
-                setClassesError(toFetchError(error, 'Unable to load classes and grade levels.'));
-                setSettledClassesKey(classesLoadKey);
-            });
-
-        return () => controller.abort();
-    }, [classesLoadKey, tenantId]);
+    const effectiveTerms = useMemo(
+        () => (isTermsOwned ? termsState.items : []),
+        [isTermsOwned, termsState.items]
+    );
 
     const effectiveClasses = useMemo(() => {
-        const list = enabled && permissions.canReadClasses ? classes : [];
+        const list = isClassesOwned ? classesState.items : [];
         return [...list].sort((a, b) =>
             a.displayOrder !== b.displayOrder
                 ? a.displayOrder - b.displayOrder
                 : a.name.localeCompare(b.name)
         );
-    }, [enabled, permissions.canReadClasses, classes]);
+    }, [isClassesOwned, classesState.items]);
 
     const effectiveSectionClassFilter = useMemo(() => {
         if (sectionClassFilter === 'ALL') return 'ALL';
@@ -262,39 +418,15 @@ export function useAcademicStructure(options: {
         return 'ALL';
     }, [effectiveClasses, sectionClassFilter]);
 
-    // Fetch Sections
-    const sectionsLoadKey =
-        enabled && tenantId && permissions.canReadSections
-            ? `${tenantId}:${effectiveSectionClassFilter}:${sectionsReload}`
-            : null;
+    const effectiveSectionsRaw = useMemo(
+        () => (isSectionsOwned ? sectionsState.items : []),
+        [isSectionsOwned, sectionsState.items]
+    );
 
-    useEffect(() => {
-        if (!sectionsLoadKey || !tenantId) return;
-
-        const controller = new AbortController();
-        const version = ++sectionsVersionRef.current;
-
-        listSections({
-            classId: effectiveSectionClassFilter === 'ALL' ? null : effectiveSectionClassFilter,
-            expectedTenantId: tenantId,
-            signal: controller.signal,
-        })
-            .then((res) => {
-                if (version !== sectionsVersionRef.current) return;
-                setSections(res.sections);
-                setSectionsError(null);
-                setSettledSectionsKey(sectionsLoadKey);
-            })
-            .catch((error: unknown) => {
-                if (version !== sectionsVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setSections([]);
-                setSectionsError(toFetchError(error, 'Unable to load class sections.'));
-                setSettledSectionsKey(sectionsLoadKey);
-            });
-
-        return () => controller.abort();
-    }, [sectionsLoadKey, tenantId, effectiveSectionClassFilter]);
+    const effectiveSections = useMemo(
+        () => [...effectiveSectionsRaw].sort((a, b) => a.name.localeCompare(b.name)),
+        [effectiveSectionsRaw]
+    );
 
     const sortedAcademicYears = useMemo(
         () =>
@@ -307,29 +439,401 @@ export function useAcademicStructure(options: {
     );
 
     const sortedTerms = useMemo(() => {
-        if (!enabled || !permissions.canReadTerms || !selectedYearId) return [];
-        return [...terms]
+        if (!isTermsOwned || !selectedYearId) return [];
+        return [...effectiveTerms]
             .filter((t) => t.academicYearId === selectedYearId)
             .sort((a, b) => compareIsoDates(a.startDate, b.startDate));
-    }, [enabled, permissions.canReadTerms, selectedYearId, terms]);
+    }, [isTermsOwned, selectedYearId, effectiveTerms]);
 
-    const effectiveSections = useMemo(
-        () =>
-            enabled && permissions.canReadSections
-                ? [...sections].sort((a, b) => a.name.localeCompare(b.name))
-                : [],
-        [enabled, permissions.canReadSections, sections]
-    );
+    // Per-stream request keys — each encodes its owner key plus the query inputs that
+    // affect that stream, so a request key change is a deterministic re-fetch.
+    const yearsRequestKey = yearsOwnerKey ? `${yearsOwnerKey}|${yearsReload}` : null;
+    const termsRequestKey =
+        termsOwnerKey && selectedYearId
+            ? `${termsOwnerKey}|${selectedYearId}|${termsReload}`
+            : null;
+    const classesRequestKey = classesOwnerKey ? `${classesOwnerKey}|${classesReload}` : null;
+    const sectionsRequestKey = sectionsOwnerKey
+        ? `${sectionsOwnerKey}|${effectiveSectionClassFilter}|${sectionsReload}`
+        : null;
+
+    // Track each stream's active owner key on the next commit and invalidate any
+    // in-flight request for the previous owner when it changes.
+    useEffect(() => {
+        activeYearsOwnerRef.current = yearsOwnerKey;
+        const leavingOwnerKey = yearsOwnerKey;
+        return () => {
+            if (activeYearsOwnerRef.current === leavingOwnerKey) {
+                activeYearsOwnerRef.current = null;
+            }
+            yearsVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setYearsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? { ownerKey: null, requestKey: null, items: [], error: null }
+                            : prev
+                    );
+                    setPreferredYearState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? { ownerKey: null, value: null } : prev
+                    );
+                });
+            }
+        };
+    }, [yearsOwnerKey]);
+
+    useEffect(() => {
+        activeTermsOwnerRef.current = termsOwnerKey;
+        const leavingOwnerKey = termsOwnerKey;
+        return () => {
+            if (activeTermsOwnerRef.current === leavingOwnerKey) {
+                activeTermsOwnerRef.current = null;
+            }
+            termsVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setTermsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? { ownerKey: null, requestKey: null, items: [], error: null }
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [termsOwnerKey]);
+
+    useEffect(() => {
+        activeClassesOwnerRef.current = classesOwnerKey;
+        const leavingOwnerKey = classesOwnerKey;
+        return () => {
+            if (activeClassesOwnerRef.current === leavingOwnerKey) {
+                activeClassesOwnerRef.current = null;
+            }
+            classesVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setClassesState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? { ownerKey: null, requestKey: null, items: [], error: null }
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [classesOwnerKey]);
+
+    useEffect(() => {
+        activeSectionsOwnerRef.current = sectionsOwnerKey;
+        const leavingOwnerKey = sectionsOwnerKey;
+        return () => {
+            if (activeSectionsOwnerRef.current === leavingOwnerKey) {
+                activeSectionsOwnerRef.current = null;
+            }
+            sectionsVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setSectionsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? { ownerKey: null, requestKey: null, items: [], error: null }
+                            : prev
+                    );
+                    setSectionClassFilterState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? { ownerKey: null, value: 'ALL' }
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [sectionsOwnerKey]);
+
+    useEffect(() => {
+        activeMutationOwnerRef.current = mutationOwnerKey;
+        const leavingOwnerKey = mutationOwnerKey;
+        return () => {
+            if (activeMutationOwnerRef.current === leavingOwnerKey) {
+                activeMutationOwnerRef.current = null;
+            }
+            mutationVersionRef.current += 1;
+            if (inFlightMutationOwnerRef.current === leavingOwnerKey) {
+                inFlightMutationOwnerRef.current = null;
+            }
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setMutationState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_ACADEMIC_MUTATION_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [mutationOwnerKey]);
+
+    // Fetch Academic Years
+    useEffect(() => {
+        if (!yearsRequestKey || !yearsOwnerKey || !verifiedTenantId) return;
+
+        const controller = new AbortController();
+        const capturedOwner = yearsOwnerKey;
+        const capturedRequest = yearsRequestKey;
+        const currentVersion = ++yearsVersionRef.current;
+
+        listAcademicYears(verifiedTenantId, controller.signal)
+            .then((res) => {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeYearsOwnerRef.current,
+                        capturedOwner,
+                        yearsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setYearsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: res.academicYears,
+                    error: null,
+                });
+            })
+            .catch((error: unknown) => {
+                if (
+                    controller.signal.aborted ||
+                    (error instanceof ApiError && error.isCancellation) ||
+                    (error as { name?: string })?.name === 'AbortError'
+                ) {
+                    return;
+                }
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeYearsOwnerRef.current,
+                        capturedOwner,
+                        yearsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setYearsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: [],
+                    error: toFetchError(error, 'Unable to load academic years.'),
+                });
+            });
+
+        return () => controller.abort();
+    }, [yearsRequestKey, yearsOwnerKey, verifiedTenantId]);
+
+    // Fetch Terms for selected Academic Year
+    useEffect(() => {
+        if (!termsRequestKey || !termsOwnerKey || !verifiedTenantId || !selectedYearId) return;
+
+        const controller = new AbortController();
+        const capturedOwner = termsOwnerKey;
+        const capturedRequest = termsRequestKey;
+        const currentVersion = ++termsVersionRef.current;
+
+        listTermsByAcademicYear(selectedYearId, verifiedTenantId, controller.signal)
+            .then((res) => {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeTermsOwnerRef.current,
+                        capturedOwner,
+                        termsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setTermsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: res.terms,
+                    error: null,
+                });
+            })
+            .catch((error: unknown) => {
+                if (
+                    controller.signal.aborted ||
+                    (error instanceof ApiError && error.isCancellation) ||
+                    (error as { name?: string })?.name === 'AbortError'
+                ) {
+                    return;
+                }
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeTermsOwnerRef.current,
+                        capturedOwner,
+                        termsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setTermsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: [],
+                    error: toFetchError(error, 'Unable to load academic terms.'),
+                });
+            });
+
+        return () => controller.abort();
+    }, [termsRequestKey, termsOwnerKey, verifiedTenantId, selectedYearId]);
+
+    // Fetch Classes
+    useEffect(() => {
+        if (!classesRequestKey || !classesOwnerKey || !verifiedTenantId) return;
+
+        const controller = new AbortController();
+        const capturedOwner = classesOwnerKey;
+        const capturedRequest = classesRequestKey;
+        const currentVersion = ++classesVersionRef.current;
+
+        listClasses(verifiedTenantId, controller.signal)
+            .then((res) => {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeClassesOwnerRef.current,
+                        capturedOwner,
+                        classesVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setClassesState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: res.classes,
+                    error: null,
+                });
+            })
+            .catch((error: unknown) => {
+                if (
+                    controller.signal.aborted ||
+                    (error instanceof ApiError && error.isCancellation) ||
+                    (error as { name?: string })?.name === 'AbortError'
+                ) {
+                    return;
+                }
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeClassesOwnerRef.current,
+                        capturedOwner,
+                        classesVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setClassesState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: [],
+                    error: toFetchError(error, 'Unable to load classes and grade levels.'),
+                });
+            });
+
+        return () => controller.abort();
+    }, [classesRequestKey, classesOwnerKey, verifiedTenantId]);
+
+    // Fetch Sections
+    useEffect(() => {
+        if (!sectionsRequestKey || !sectionsOwnerKey || !verifiedTenantId) return;
+
+        const controller = new AbortController();
+        const capturedOwner = sectionsOwnerKey;
+        const capturedRequest = sectionsRequestKey;
+        const currentVersion = ++sectionsVersionRef.current;
+
+        listSections({
+            classId: effectiveSectionClassFilter === 'ALL' ? null : effectiveSectionClassFilter,
+            expectedTenantId: verifiedTenantId,
+            signal: controller.signal,
+        })
+            .then((res) => {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeSectionsOwnerRef.current,
+                        capturedOwner,
+                        sectionsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setSectionsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: res.sections,
+                    error: null,
+                });
+            })
+            .catch((error: unknown) => {
+                if (
+                    controller.signal.aborted ||
+                    (error instanceof ApiError && error.isCancellation) ||
+                    (error as { name?: string })?.name === 'AbortError'
+                ) {
+                    return;
+                }
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeSectionsOwnerRef.current,
+                        capturedOwner,
+                        sectionsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setSectionsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: [],
+                    error: toFetchError(error, 'Unable to load class sections.'),
+                });
+            });
+
+        return () => controller.abort();
+    }, [sectionsRequestKey, sectionsOwnerKey, verifiedTenantId, effectiveSectionClassFilter]);
+
+    const isLoadingYears =
+        Boolean(yearsRequestKey) && !(isYearsOwned && yearsState.requestKey === yearsRequestKey);
+    const isLoadingTerms =
+        Boolean(termsRequestKey) && !(isTermsOwned && termsState.requestKey === termsRequestKey);
+    const isLoadingClasses =
+        Boolean(classesRequestKey) &&
+        !(isClassesOwned && classesState.requestKey === classesRequestKey);
+    const isLoadingSections =
+        Boolean(sectionsRequestKey) &&
+        !(isSectionsOwned && sectionsState.requestKey === sectionsRequestKey);
 
     const clearFeedback = useCallback(() => {
-        setMutationError(null);
-        setMutationNotice(null);
+        const currentOwner = activeMutationOwnerRef.current;
+        if (!currentOwner) {
+            setMutationState(EMPTY_ACADEMIC_MUTATION_STATE);
+            return;
+        }
+        setMutationState((prev) =>
+            prev.ownerKey === currentOwner ? { ...prev, notice: null, error: null } : prev
+        );
     }, []);
 
     // Helper ensuring no two academic years remain marked ACTIVE simultaneously in client state
     const reconcileActiveYearList = useCallback(
         (updated: AcademicYear, previousActive?: AcademicYear | null) => {
-            setAcademicYears((prev) => {
+            setYears((prev) => {
                 const withoutUpdated = prev.filter((item) => item.id !== updated.id);
                 const normalized = withoutUpdated.map((item) => {
                     if (previousActive && item.id === previousActive.id) {
@@ -343,7 +847,7 @@ export function useAcademicStructure(options: {
                 return [...normalized, updated];
             });
         },
-        []
+        [setYears]
     );
 
     // Reload triggers
@@ -363,7 +867,12 @@ export function useAcademicStructure(options: {
 
     const saveNewAcademicYear = useCallback(
         async (request: CreateAcademicYearRequest): Promise<{ ok: boolean; error?: AcademicMutationError }> => {
-            if (!enabled || !tenantId || !permissions.canCreateYears || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canCreateYears ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return { ok: false };
             }
             if (request.status === 'ACTIVE' && !permissions.canActivateYears) {
@@ -376,33 +885,88 @@ export function useAcademicStructure(options: {
                 };
             }
 
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = yearsOwnerKey;
+            const capturedVersion = yearsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await createAcademicYear(request, tenantId);
-                reconcileActiveYearList(res.academicYear, res.previousActiveAcademicYear);
-                setPreferredYearId(res.academicYear.id);
-                setMutationNotice(
-                    res.message || `Academic year "${res.academicYear.name}" created successfully.`
-                );
+                const res = await createAcademicYear(request, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return { ok: false };
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeYearsOwnerRef.current,
+                        capturedOwner,
+                        yearsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    reconcileActiveYearList(res.academicYear, res.previousActiveAcademicYear);
+                    setPreferredYearId(res.academicYear.id);
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice:
+                        res.message || `Academic year "${res.academicYear.name}" created successfully.`,
+                    error: null,
+                });
                 return { ok: true };
             } catch (err: unknown) {
                 const formatted = toMutationError(err, 'Unable to create academic year.');
-                setMutationError(formatted);
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return { ok: false, error: formatted };
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
         [
-            enabled,
-            tenantId,
+            mutationOwnerKey,
+            verifiedTenantId,
             permissions.canCreateYears,
             permissions.canActivateYears,
-            clearFeedback,
             reconcileActiveYearList,
+            setPreferredYearId,
+            yearsOwnerKey,
         ]
     );
 
@@ -411,114 +975,322 @@ export function useAcademicStructure(options: {
             yearId: string,
             request: UpdateAcademicYearRequest
         ): Promise<{ ok: boolean; error?: AcademicMutationError }> => {
-            if (!enabled || !tenantId || !permissions.canUpdateYears || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canUpdateYears ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return { ok: false };
             }
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = yearsOwnerKey;
+            const capturedVersion = yearsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await updateAcademicYear(yearId, request, tenantId);
-                reconcileActiveYearList(res.academicYear);
-                setMutationNotice(
-                    res.message || `Academic year "${res.academicYear.name}" updated successfully.`
-                );
+                const res = await updateAcademicYear(yearId, request, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return { ok: false };
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeYearsOwnerRef.current,
+                        capturedOwner,
+                        yearsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    reconcileActiveYearList(res.academicYear);
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice:
+                        res.message || `Academic year "${res.academicYear.name}" updated successfully.`,
+                    error: null,
+                });
                 return { ok: true };
             } catch (err: unknown) {
                 const formatted = toMutationError(err, 'Unable to update academic year.');
-                setMutationError(formatted);
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return { ok: false, error: formatted };
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canUpdateYears, clearFeedback, reconcileActiveYearList]
+        [
+            mutationOwnerKey,
+            verifiedTenantId,
+            permissions.canUpdateYears,
+            reconcileActiveYearList,
+            yearsOwnerKey,
+        ]
     );
 
     const changeAcademicYearStatus = useCallback(
         async (year: AcademicYear, nextStatus: AcademicCalendarStatus): Promise<boolean> => {
-            if (!enabled || !tenantId || !permissions.canActivateYears || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canActivateYears ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return false;
             }
             if (!isCalendarStatusTransitionAllowed(year.status, nextStatus)) {
-                setMutationError(
-                    toMutationError(
+                setMutationState({
+                    ownerKey: mutationOwnerKey,
+                    isMutating: false,
+                    notice: null,
+                    error: toMutationError(
                         new ApiError(`Invalid status transition from ${year.status} to ${nextStatus}.`, 400),
                         'Invalid transition.'
-                    )
-                );
+                    ),
+                });
                 return false;
             }
 
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = yearsOwnerKey;
+            const capturedVersion = yearsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await updateAcademicYearStatus(year.id, nextStatus, tenantId);
-                reconcileActiveYearList(res.academicYear, res.previousActiveAcademicYear);
-                reloadYears();
-                setMutationNotice(
-                    res.message || `Academic year "${res.academicYear.name}" marked as ${nextStatus}.`
-                );
+                const res = await updateAcademicYearStatus(year.id, nextStatus, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return false;
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeYearsOwnerRef.current,
+                        capturedOwner,
+                        yearsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    reconcileActiveYearList(res.academicYear, res.previousActiveAcademicYear);
+                    reloadYears();
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice:
+                        res.message || `Academic year "${res.academicYear.name}" marked as ${nextStatus}.`,
+                    error: null,
+                });
                 return true;
             } catch (err: unknown) {
-                setMutationError(toMutationError(err, 'Unable to change academic year status.'));
+                const formatted = toMutationError(err, 'Unable to change academic year status.');
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return false;
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
         [
-            enabled,
-            tenantId,
+            mutationOwnerKey,
+            verifiedTenantId,
             permissions.canActivateYears,
-            clearFeedback,
             reconcileActiveYearList,
             reloadYears,
+            yearsOwnerKey,
         ]
     );
 
     const removeAcademicYear = useCallback(
         async (year: AcademicYear): Promise<boolean> => {
-            if (!enabled || !tenantId || isMutatingRef.current) return false;
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
+                return false;
+            }
             const check = evaluateAcademicYearDeleteEligibility({
                 year,
-                loadedTerms: terms,
+                loadedTerms: effectiveTerms,
                 canDeletePermission: permissions.canDeleteYears,
             });
             if (!check.allowed) {
                 if (check.reason) {
-                    setMutationError(toMutationError(new ApiError(check.reason, 400), check.reason));
+                    setMutationState({
+                        ownerKey: mutationOwnerKey,
+                        isMutating: false,
+                        notice: null,
+                        error: toMutationError(new ApiError(check.reason, 400), check.reason),
+                    });
                 }
                 return false;
             }
 
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = yearsOwnerKey;
+            const capturedVersion = yearsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
                 const res = await deleteAcademicYear(year.id);
-                setAcademicYears((prev) => prev.filter((item) => item.id !== year.id));
-                setMutationNotice(res.message || `Academic year "${year.name}" deleted.`);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return false;
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeYearsOwnerRef.current,
+                        capturedOwner,
+                        yearsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setYears((prev) => prev.filter((item) => item.id !== year.id));
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Academic year "${year.name}" deleted.`,
+                    error: null,
+                });
                 return true;
             } catch (err: unknown) {
-                setMutationError(toMutationError(err, 'Unable to delete academic year.'));
+                const formatted = toMutationError(err, 'Unable to delete academic year.');
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return false;
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canDeleteYears, terms, clearFeedback]
+        [
+            mutationOwnerKey,
+            verifiedTenantId,
+            permissions.canDeleteYears,
+            effectiveTerms,
+            setYears,
+            yearsOwnerKey,
+        ]
     );
 
     // ---------- Term Mutations ----------
 
     const saveNewTerm = useCallback(
         async (request: CreateAcademicTermRequest): Promise<{ ok: boolean; error?: AcademicMutationError }> => {
-            if (!enabled || !tenantId || !permissions.canCreateTerms || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canCreateTerms ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return { ok: false };
             }
             if (request.status === 'ACTIVE' && !permissions.canActivateTerms) {
@@ -531,32 +1303,89 @@ export function useAcademicStructure(options: {
                 };
             }
 
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = termsOwnerKey;
+            const capturedVersion = termsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await createAcademicTerm(request, tenantId);
-                setTerms((prev) => [...prev, res.term]);
-                setPreferredYearId(res.term.academicYearId);
-                reloadYears();
-                setMutationNotice(res.message || `Term "${res.term.name}" created successfully.`);
+                const res = await createAcademicTerm(request, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return { ok: false };
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeTermsOwnerRef.current,
+                        capturedOwner,
+                        termsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setTerms((prev) => [...prev, res.term]);
+                    setPreferredYearId(res.term.academicYearId);
+                    reloadYears();
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Term "${res.term.name}" created successfully.`,
+                    error: null,
+                });
                 return { ok: true };
             } catch (err: unknown) {
                 const formatted = toMutationError(err, 'Unable to create term.');
-                setMutationError(formatted);
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return { ok: false, error: formatted };
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
         [
-            enabled,
-            tenantId,
+            mutationOwnerKey,
+            verifiedTenantId,
             permissions.canCreateTerms,
             permissions.canActivateTerms,
-            clearFeedback,
             reloadYears,
+            setTerms,
+            setPreferredYearId,
+            termsOwnerKey,
         ]
     );
 
@@ -565,119 +1394,375 @@ export function useAcademicStructure(options: {
             termId: string,
             request: UpdateAcademicTermRequest
         ): Promise<{ ok: boolean; error?: AcademicMutationError }> => {
-            if (!enabled || !tenantId || !permissions.canUpdateTerms || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canUpdateTerms ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return { ok: false };
             }
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = termsOwnerKey;
+            const capturedVersion = termsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await updateAcademicTerm(termId, request, tenantId);
-                setTerms((prev) => prev.map((item) => (item.id === termId ? res.term : item)));
-                setMutationNotice(res.message || `Term "${res.term.name}" updated successfully.`);
+                const res = await updateAcademicTerm(termId, request, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return { ok: false };
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeTermsOwnerRef.current,
+                        capturedOwner,
+                        termsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setTerms((prev) => prev.map((item) => (item.id === termId ? res.term : item)));
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Term "${res.term.name}" updated successfully.`,
+                    error: null,
+                });
                 return { ok: true };
             } catch (err: unknown) {
                 const formatted = toMutationError(err, 'Unable to update term.');
-                setMutationError(formatted);
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return { ok: false, error: formatted };
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canUpdateTerms, clearFeedback]
+        [mutationOwnerKey, verifiedTenantId, permissions.canUpdateTerms, setTerms, termsOwnerKey]
     );
 
     const changeTermStatus = useCallback(
         async (term: AcademicTerm, nextStatus: AcademicCalendarStatus): Promise<boolean> => {
-            if (!enabled || !tenantId || !permissions.canActivateTerms || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canActivateTerms ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return false;
             }
             if (!isCalendarStatusTransitionAllowed(term.status, nextStatus)) {
                 return false;
             }
 
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = termsOwnerKey;
+            const capturedVersion = termsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await updateAcademicTermStatus(term.id, nextStatus, tenantId);
-                setTerms((prev) => prev.map((item) => (item.id === term.id ? res.term : item)));
-                reloadTerms();
-                setMutationNotice(res.message || `Term "${res.term.name}" marked as ${nextStatus}.`);
+                const res = await updateAcademicTermStatus(term.id, nextStatus, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return false;
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeTermsOwnerRef.current,
+                        capturedOwner,
+                        termsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setTerms((prev) => prev.map((item) => (item.id === term.id ? res.term : item)));
+                    reloadTerms();
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Term "${res.term.name}" marked as ${nextStatus}.`,
+                    error: null,
+                });
                 return true;
             } catch (err: unknown) {
-                setMutationError(toMutationError(err, 'Unable to change term status.'));
+                const formatted = toMutationError(err, 'Unable to change term status.');
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return false;
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canActivateTerms, clearFeedback, reloadTerms]
+        [
+            mutationOwnerKey,
+            verifiedTenantId,
+            permissions.canActivateTerms,
+            reloadTerms,
+            setTerms,
+            termsOwnerKey,
+        ]
     );
 
     const removeTerm = useCallback(
         async (term: AcademicTerm): Promise<boolean> => {
-            if (!enabled || !tenantId || isMutatingRef.current) return false;
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
+                return false;
+            }
             const check = evaluateTermDeleteEligibility({
                 term,
                 canDeletePermission: permissions.canDeleteTerms,
             });
             if (!check.allowed) {
                 if (check.reason) {
-                    setMutationError(toMutationError(new ApiError(check.reason, 400), check.reason));
+                    setMutationState({
+                        ownerKey: mutationOwnerKey,
+                        isMutating: false,
+                        notice: null,
+                        error: toMutationError(new ApiError(check.reason, 400), check.reason),
+                    });
                 }
                 return false;
             }
 
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = termsOwnerKey;
+            const capturedVersion = termsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
                 const res = await deleteAcademicTerm(term.id);
-                setTerms((prev) => prev.filter((item) => item.id !== term.id));
-                reloadYears();
-                setMutationNotice(res.message || `Term "${term.name}" deleted.`);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return false;
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeTermsOwnerRef.current,
+                        capturedOwner,
+                        termsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setTerms((prev) => prev.filter((item) => item.id !== term.id));
+                    reloadYears();
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Term "${term.name}" deleted.`,
+                    error: null,
+                });
                 return true;
             } catch (err: unknown) {
-                setMutationError(toMutationError(err, 'Unable to delete term.'));
+                const formatted = toMutationError(err, 'Unable to delete term.');
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return false;
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canDeleteTerms, clearFeedback, reloadYears]
+        [mutationOwnerKey, verifiedTenantId, permissions.canDeleteTerms, reloadYears, setTerms, termsOwnerKey]
     );
 
     // ---------- Class Mutations ----------
 
     const saveNewClass = useCallback(
         async (request: CreateAcademicClassRequest): Promise<{ ok: boolean; error?: AcademicMutationError }> => {
-            if (!enabled || !tenantId || !permissions.canCreateClasses || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canCreateClasses ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return { ok: false };
             }
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = classesOwnerKey;
+            const capturedVersion = classesVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await createAcademicClass(request, tenantId);
-                setClasses((prev) => [...prev, res.academicClass]);
-                setMutationNotice(
-                    res.message || `Class / level "${res.academicClass.name}" created successfully.`
-                );
+                const res = await createAcademicClass(request, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return { ok: false };
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeClassesOwnerRef.current,
+                        capturedOwner,
+                        classesVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setClasses((prev) => [...prev, res.academicClass]);
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice:
+                        res.message || `Class / level "${res.academicClass.name}" created successfully.`,
+                    error: null,
+                });
                 return { ok: true };
             } catch (err: unknown) {
                 const formatted = toMutationError(err, 'Unable to create class.');
-                setMutationError(formatted);
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return { ok: false, error: formatted };
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canCreateClasses, clearFeedback]
+        [mutationOwnerKey, verifiedTenantId, permissions.canCreateClasses, setClasses, classesOwnerKey]
     );
 
     const saveEditedClass = useCallback(
@@ -685,128 +1770,396 @@ export function useAcademicStructure(options: {
             classId: string,
             request: CreateAcademicClassRequest
         ): Promise<{ ok: boolean; error?: AcademicMutationError }> => {
-            if (!enabled || !tenantId || !permissions.canUpdateClasses || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canUpdateClasses ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return { ok: false };
             }
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = classesOwnerKey;
+            const capturedVersion = classesVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await updateAcademicClass(classId, request, tenantId);
-                setClasses((prev) =>
-                    prev.map((item) => (item.id === classId ? res.academicClass : item))
-                );
-                reloadSections();
-                setMutationNotice(
-                    res.message || `Class / level "${res.academicClass.name}" updated successfully.`
-                );
+                const res = await updateAcademicClass(classId, request, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return { ok: false };
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeClassesOwnerRef.current,
+                        capturedOwner,
+                        classesVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setClasses((prev) =>
+                        prev.map((item) => (item.id === classId ? res.academicClass : item))
+                    );
+                    reloadSections();
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice:
+                        res.message || `Class / level "${res.academicClass.name}" updated successfully.`,
+                    error: null,
+                });
                 return { ok: true };
             } catch (err: unknown) {
                 const formatted = toMutationError(err, 'Unable to update class.');
-                setMutationError(formatted);
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return { ok: false, error: formatted };
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canUpdateClasses, clearFeedback, reloadSections]
+        [
+            mutationOwnerKey,
+            verifiedTenantId,
+            permissions.canUpdateClasses,
+            reloadSections,
+            setClasses,
+            classesOwnerKey,
+        ]
     );
 
     const changeClassStatus = useCallback(
         async (academicClass: AcademicClass, nextStatus: AcademicUnitStatus): Promise<boolean> => {
             if (
-                !enabled ||
-                !tenantId ||
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
                 !permissions.canUpdateClasses ||
                 academicClass.status === nextStatus ||
-                isMutatingRef.current
+                inFlightMutationOwnerRef.current === mutationOwnerKey
             ) {
                 return false;
             }
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = classesOwnerKey;
+            const capturedVersion = classesVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await updateAcademicClassStatus(academicClass.id, nextStatus, tenantId);
-                setClasses((prev) =>
-                    prev.map((item) => (item.id === academicClass.id ? res.academicClass : item))
+                const res = await updateAcademicClassStatus(
+                    academicClass.id,
+                    nextStatus,
+                    verifiedTenantId
                 );
-                setMutationNotice(
-                    res.message || `Class "${res.academicClass.name}" marked as ${nextStatus}.`
-                );
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return false;
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeClassesOwnerRef.current,
+                        capturedOwner,
+                        classesVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setClasses((prev) =>
+                        prev.map((item) => (item.id === academicClass.id ? res.academicClass : item))
+                    );
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Class "${res.academicClass.name}" marked as ${nextStatus}.`,
+                    error: null,
+                });
                 return true;
             } catch (err: unknown) {
-                setMutationError(toMutationError(err, 'Unable to change class status.'));
+                const formatted = toMutationError(err, 'Unable to change class status.');
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return false;
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canUpdateClasses, clearFeedback]
+        [mutationOwnerKey, verifiedTenantId, permissions.canUpdateClasses, setClasses, classesOwnerKey]
     );
 
     const removeClass = useCallback(
         async (academicClass: AcademicClass): Promise<boolean> => {
-            if (!enabled || !tenantId || isMutatingRef.current) return false;
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
+                return false;
+            }
             const check = evaluateClassDeleteEligibility({
                 academicClass,
-                loadedSections: sections,
+                loadedSections: effectiveSectionsRaw,
                 canDeletePermission: permissions.canDeleteClasses,
             });
             if (!check.allowed) {
                 if (check.reason) {
-                    setMutationError(toMutationError(new ApiError(check.reason, 400), check.reason));
+                    setMutationState({
+                        ownerKey: mutationOwnerKey,
+                        isMutating: false,
+                        notice: null,
+                        error: toMutationError(new ApiError(check.reason, 400), check.reason),
+                    });
                 }
                 return false;
             }
 
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = classesOwnerKey;
+            const capturedVersion = classesVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
                 const res = await deleteAcademicClass(academicClass.id);
-                setClasses((prev) => prev.filter((item) => item.id !== academicClass.id));
-                setMutationNotice(res.message || `Class "${academicClass.name}" deleted.`);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return false;
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeClassesOwnerRef.current,
+                        capturedOwner,
+                        classesVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setClasses((prev) => prev.filter((item) => item.id !== academicClass.id));
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Class "${academicClass.name}" deleted.`,
+                    error: null,
+                });
                 return true;
             } catch (err: unknown) {
-                setMutationError(toMutationError(err, 'Unable to delete class.'));
+                const formatted = toMutationError(err, 'Unable to delete class.');
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return false;
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canDeleteClasses, sections, clearFeedback]
+        [
+            mutationOwnerKey,
+            verifiedTenantId,
+            permissions.canDeleteClasses,
+            effectiveSectionsRaw,
+            setClasses,
+            classesOwnerKey,
+        ]
     );
 
     // ---------- Section Mutations ----------
 
     const saveNewSection = useCallback(
         async (request: CreateAcademicSectionRequest): Promise<{ ok: boolean; error?: AcademicMutationError }> => {
-            if (!enabled || !tenantId || !permissions.canCreateSections || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canCreateSections ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return { ok: false };
             }
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = sectionsOwnerKey;
+            const capturedVersion = sectionsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await createAcademicSection(request, tenantId);
-                setSections((prev) => [...prev, res.section]);
-                reloadClasses();
-                setMutationNotice(res.message || `Section "${res.section.name}" created successfully.`);
+                const res = await createAcademicSection(request, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return { ok: false };
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeSectionsOwnerRef.current,
+                        capturedOwner,
+                        sectionsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setSections((prev) => [...prev, res.section]);
+                    reloadClasses();
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Section "${res.section.name}" created successfully.`,
+                    error: null,
+                });
                 return { ok: true };
             } catch (err: unknown) {
                 const formatted = toMutationError(err, 'Unable to create section.');
-                setMutationError(formatted);
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return { ok: false, error: formatted };
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canCreateSections, clearFeedback, reloadClasses]
+        [
+            mutationOwnerKey,
+            verifiedTenantId,
+            permissions.canCreateSections,
+            reloadClasses,
+            setSections,
+            sectionsOwnerKey,
+        ]
     );
 
     const saveEditedSection = useCallback(
@@ -814,98 +2167,303 @@ export function useAcademicStructure(options: {
             sectionId: string,
             request: CreateAcademicSectionRequest
         ): Promise<{ ok: boolean; error?: AcademicMutationError }> => {
-            if (!enabled || !tenantId || !permissions.canUpdateSections || isMutatingRef.current) {
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                !permissions.canUpdateSections ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
                 return { ok: false };
             }
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = sectionsOwnerKey;
+            const capturedVersion = sectionsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await updateAcademicSection(sectionId, request, tenantId);
-                setSections((prev) =>
-                    prev.map((item) => (item.id === sectionId ? res.section : item))
-                );
-                reloadClasses();
-                setMutationNotice(res.message || `Section "${res.section.name}" updated successfully.`);
+                const res = await updateAcademicSection(sectionId, request, verifiedTenantId);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return { ok: false };
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeSectionsOwnerRef.current,
+                        capturedOwner,
+                        sectionsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setSections((prev) =>
+                        prev.map((item) => (item.id === sectionId ? res.section : item))
+                    );
+                    reloadClasses();
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Section "${res.section.name}" updated successfully.`,
+                    error: null,
+                });
                 return { ok: true };
             } catch (err: unknown) {
                 const formatted = toMutationError(err, 'Unable to update section.');
-                setMutationError(formatted);
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return { ok: false, error: formatted };
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canUpdateSections, clearFeedback, reloadClasses]
+        [
+            mutationOwnerKey,
+            verifiedTenantId,
+            permissions.canUpdateSections,
+            reloadClasses,
+            setSections,
+            sectionsOwnerKey,
+        ]
     );
 
     const changeSectionStatus = useCallback(
         async (section: AcademicSection, nextStatus: AcademicUnitStatus): Promise<boolean> => {
             if (
-                !enabled ||
-                !tenantId ||
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
                 !permissions.canUpdateSections ||
                 section.status === nextStatus ||
-                isMutatingRef.current
+                inFlightMutationOwnerRef.current === mutationOwnerKey
             ) {
                 return false;
             }
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = sectionsOwnerKey;
+            const capturedVersion = sectionsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
-                const res = await updateAcademicSectionStatus(section.id, nextStatus, tenantId);
-                setSections((prev) =>
-                    prev.map((item) => (item.id === section.id ? res.section : item))
+                const res = await updateAcademicSectionStatus(
+                    section.id,
+                    nextStatus,
+                    verifiedTenantId
                 );
-                setMutationNotice(
-                    res.message || `Section "${res.section.name}" marked as ${nextStatus}.`
-                );
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return false;
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeSectionsOwnerRef.current,
+                        capturedOwner,
+                        sectionsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setSections((prev) =>
+                        prev.map((item) => (item.id === section.id ? res.section : item))
+                    );
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Section "${res.section.name}" marked as ${nextStatus}.`,
+                    error: null,
+                });
                 return true;
             } catch (err: unknown) {
-                setMutationError(toMutationError(err, 'Unable to change section status.'));
+                const formatted = toMutationError(err, 'Unable to change section status.');
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return false;
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canUpdateSections, clearFeedback]
+        [mutationOwnerKey, verifiedTenantId, permissions.canUpdateSections, setSections, sectionsOwnerKey]
     );
 
     const removeSection = useCallback(
         async (section: AcademicSection): Promise<boolean> => {
-            if (!enabled || !tenantId || isMutatingRef.current) return false;
+            if (
+                !mutationOwnerKey ||
+                !verifiedTenantId ||
+                inFlightMutationOwnerRef.current === mutationOwnerKey
+            ) {
+                return false;
+            }
             const check = evaluateSectionDeleteEligibility({
                 section,
                 canDeletePermission: permissions.canDeleteSections,
             });
             if (!check.allowed) {
                 if (check.reason) {
-                    setMutationError(toMutationError(new ApiError(check.reason, 400), check.reason));
+                    setMutationState({
+                        ownerKey: mutationOwnerKey,
+                        isMutating: false,
+                        notice: null,
+                        error: toMutationError(new ApiError(check.reason, 400), check.reason),
+                    });
                 }
                 return false;
             }
 
-            clearFeedback();
-            isMutatingRef.current = true;
-            setIsMutating(true);
+            const capturedMutationOwner = mutationOwnerKey;
+            const capturedMutationVersion = mutationVersionRef.current;
+            const capturedOwner = sectionsOwnerKey;
+            const capturedVersion = sectionsVersionRef.current;
+
+            inFlightMutationOwnerRef.current = capturedMutationOwner;
+            setMutationState({
+                ownerKey: capturedMutationOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
             try {
                 const res = await deleteAcademicSection(section.id);
-                setSections((prev) => prev.filter((item) => item.id !== section.id));
-                reloadClasses();
-                setMutationNotice(res.message || `Section "${section.name}" deleted.`);
+                if (
+                    !canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    return false;
+                }
+                if (
+                    canCommitScopedMutation(
+                        activeSectionsOwnerRef.current,
+                        capturedOwner,
+                        sectionsVersionRef.current,
+                        capturedVersion
+                    )
+                ) {
+                    setSections((prev) => prev.filter((item) => item.id !== section.id));
+                    reloadClasses();
+                }
+                setMutationState({
+                    ownerKey: capturedMutationOwner,
+                    isMutating: false,
+                    notice: res.message || `Section "${section.name}" deleted.`,
+                    error: null,
+                });
                 return true;
             } catch (err: unknown) {
-                setMutationError(toMutationError(err, 'Unable to delete section.'));
+                const formatted = toMutationError(err, 'Unable to delete section.');
+                if (
+                    canCommitScopedMutation(
+                        activeMutationOwnerRef.current,
+                        capturedMutationOwner,
+                        mutationVersionRef.current,
+                        capturedMutationVersion
+                    )
+                ) {
+                    setMutationState({
+                        ownerKey: capturedMutationOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: formatted,
+                    });
+                }
                 return false;
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightMutationOwnerRef.current === capturedMutationOwner) {
+                    inFlightMutationOwnerRef.current = null;
+                }
+                if (activeMutationOwnerRef.current === capturedMutationOwner) {
+                    setMutationState((prev) =>
+                        prev.ownerKey === capturedMutationOwner
+                            ? { ...prev, isMutating: false }
+                            : prev
+                    );
+                }
             }
         },
-        [enabled, tenantId, permissions.canDeleteSections, clearFeedback, reloadClasses]
+        [
+            mutationOwnerKey,
+            verifiedTenantId,
+            permissions.canDeleteSections,
+            reloadClasses,
+            setSections,
+            sectionsOwnerKey,
+        ]
+    );
+
+    const isMutationOwned = Boolean(
+        mutationOwnerKey && mutationState.ownerKey === mutationOwnerKey
     );
 
     return {
@@ -914,30 +2472,30 @@ export function useAcademicStructure(options: {
         selectedYearId,
         selectedAcademicYear,
         setSelectedYearId: setPreferredYearId,
-        isLoadingYears: Boolean(yearsLoadKey) && settledYearsKey !== yearsLoadKey,
-        yearsError: enabled && permissions.canReadYears ? yearsError : null,
+        isLoadingYears,
+        yearsError: isYearsOwned ? yearsState.error : null,
         reloadYears,
 
         terms: sortedTerms,
-        isLoadingTerms: Boolean(termsLoadKey) && settledTermsKey !== termsLoadKey,
-        termsError: enabled && permissions.canReadTerms ? termsError : null,
+        isLoadingTerms,
+        termsError: isTermsOwned ? termsState.error : null,
         reloadTerms,
 
         classes: effectiveClasses,
-        isLoadingClasses: Boolean(classesLoadKey) && settledClassesKey !== classesLoadKey,
-        classesError: enabled && permissions.canReadClasses ? classesError : null,
+        isLoadingClasses,
+        classesError: isClassesOwned ? classesState.error : null,
         reloadClasses,
 
         sections: effectiveSections,
         sectionClassFilter: effectiveSectionClassFilter,
         setSectionClassFilter,
-        isLoadingSections: Boolean(sectionsLoadKey) && settledSectionsKey !== sectionsLoadKey,
-        sectionsError: enabled && permissions.canReadSections ? sectionsError : null,
+        isLoadingSections,
+        sectionsError: isSectionsOwned ? sectionsState.error : null,
         reloadSections,
 
-        isMutating,
-        mutationNotice,
-        mutationError,
+        isMutating: isMutationOwned ? mutationState.isMutating : false,
+        mutationNotice: isMutationOwned ? mutationState.notice : null,
+        mutationError: isMutationOwned ? mutationState.error : null,
         clearFeedback,
 
         saveNewAcademicYear,
@@ -963,4 +2521,3 @@ export function useAcademicStructure(options: {
         reloadAll,
     };
 }
-

@@ -19,6 +19,11 @@ import {
     sanitizeSchoolAssetUrl,
 } from '../../utils/branding';
 import { useAuth } from '../../hooks/useAuth';
+import { deriveVerifiedSchoolOwnerIdentity } from '../../utils/school-owner-scope';
+import {
+    areTenantIdentitiesEqual,
+    normalizeTenantId,
+} from '../../utils/tenant-identity';
 import { useTenantContext } from './TenantProvider';
 
 export interface ActiveSchoolTheme {
@@ -112,15 +117,39 @@ export const ThemeProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
     const [override, setOverride] = useState<VerifiedTenantThemeOverride | null>(null);
 
-    const isVerifiedSchoolDomain = classification === 'SCHOOL' && Boolean(tenantId);
-    const hasCrossDomainUserConflict =
-        Boolean(user) &&
-        (user?.accountType !== 'SCHOOL' || (Boolean(tenantId) && user.tenantId !== tenantId));
+    const normalizedTenantId = normalizeTenantId(tenantId);
+    const isVerifiedSchoolDomain = classification === 'SCHOOL' && normalizedTenantId !== '';
+    const verifiedOwner = deriveVerifiedSchoolOwnerIdentity(user, normalizedTenantId, classification);
+    const hasCrossDomainUserConflict = Boolean(user) && verifiedOwner === null;
 
     const isSchoolThemeActive = isVerifiedSchoolDomain && !hasCrossDomainUserConflict;
 
+    // Tenant-specific overrides are only honored for the verified, authenticated
+    // identity of the currently active school tenant. Logged-out sessions, cross-domain
+    // conflicts, and tenant transitions synchronously drop the previous owner's override.
+    const hasVerifiedSchoolOwner = verifiedOwner !== null;
+
     const activeOverride =
-        isSchoolThemeActive && override && override.tenantId === tenantId ? override : null;
+        hasVerifiedSchoolOwner &&
+        override &&
+        areTenantIdentitiesEqual(override.tenantId, normalizedTenantId)
+            ? override
+            : null;
+
+    // Clear any stored override on logout, invalid owner, cross-domain conflict, or
+    // tenant transition so a previous tenant's theme can never remain in memory or
+    // reappear on later switch-back, while preserving same-tenant session updates.
+    useEffect(() => {
+        if (!hasVerifiedSchoolOwner || !normalizedTenantId) {
+            return;
+        }
+        const leavingTenantId = normalizedTenantId;
+        return () => {
+            setOverride((prev) =>
+                prev && areTenantIdentitiesEqual(prev.tenantId, leavingTenantId) ? null : prev
+            );
+        };
+    }, [hasVerifiedSchoolOwner, normalizedTenantId]);
 
     const schoolTheme = useMemo<ActiveSchoolTheme>(() => {
         if (!isSchoolThemeActive) {
@@ -139,7 +168,8 @@ export const ThemeProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         const resolvedPrimary = primaryCandidate ?? DEFAULT_SCHOOL_BRANDING.primaryColor;
         const resolvedSecondary = secondaryCandidate ?? DEFAULT_SCHOOL_BRANDING.secondaryColor;
 
-        const resolvedSchoolName = activeOverride?.schoolName ?? tenantSchoolName ?? null;
+        const resolvedSchoolName =
+            activeOverride?.schoolName ?? (tenantSchoolName?.trim() || null);
         const resolvedLogoUrl =
             activeOverride !== null ? activeOverride.logoUrl : tenantLogoUrl ?? null;
         const resolvedFaviconUrl =
@@ -215,31 +245,25 @@ export const ThemeProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             }
         ) => {
             // Strictly reject unverified tenant contexts or cross-tenant branding updates.
-            if (classification !== 'SCHOOL' || !tenantId || targetTenantId !== tenantId) {
+            if (
+                !hasVerifiedSchoolOwner ||
+                !areTenantIdentitiesEqual(targetTenantId, normalizedTenantId)
+            ) {
                 return;
             }
 
             setOverride((prev) => {
-                const baseName =
-                    prev && prev.tenantId === targetTenantId
-                        ? prev.schoolName
-                        : tenantSchoolName ?? null;
-                const baseLogo =
-                    prev && prev.tenantId === targetTenantId
-                        ? prev.logoUrl
-                        : tenantLogoUrl ?? null;
-                const baseFavicon =
-                    prev && prev.tenantId === targetTenantId
-                        ? prev.faviconUrl
-                        : tenantFaviconUrl ?? null;
-                const basePrimary =
-                    prev && prev.tenantId === targetTenantId
-                        ? prev.primaryColor
-                        : sanitizeBrandHexColor(tenantBranding?.primaryColor);
-                const baseSecondary =
-                    prev && prev.tenantId === targetTenantId
-                        ? prev.secondaryColor
-                        : sanitizeBrandHexColor(tenantBranding?.secondaryColor);
+                const isSameTenantPrev =
+                    prev !== null && areTenantIdentitiesEqual(prev.tenantId, targetTenantId);
+                const baseName = isSameTenantPrev ? prev.schoolName : tenantSchoolName ?? null;
+                const baseLogo = isSameTenantPrev ? prev.logoUrl : tenantLogoUrl ?? null;
+                const baseFavicon = isSameTenantPrev ? prev.faviconUrl : tenantFaviconUrl ?? null;
+                const basePrimary = isSameTenantPrev
+                    ? prev.primaryColor
+                    : sanitizeBrandHexColor(tenantBranding?.primaryColor);
+                const baseSecondary = isSameTenantPrev
+                    ? prev.secondaryColor
+                    : sanitizeBrandHexColor(tenantBranding?.secondaryColor);
 
                 const nextName =
                     payload.identity && 'name' in payload.identity
@@ -266,8 +290,9 @@ export const ThemeProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                         ? sanitizeBrandHexColor(payload.branding.secondaryColor)
                         : baseSecondary;
 
+                const cleanTargetTenantId = normalizeTenantId(targetTenantId);
                 return {
-                    tenantId: targetTenantId,
+                    tenantId: cleanTargetTenantId,
                     schoolName: nextName,
                     logoUrl: nextLogo,
                     faviconUrl: nextFavicon,
@@ -276,7 +301,7 @@ export const ThemeProvider: React.FC<{ children: ReactNode }> = ({ children }) =
                 };
             });
         },
-        [classification, tenantId, tenantSchoolName, tenantLogoUrl, tenantFaviconUrl, tenantBranding]
+        [hasVerifiedSchoolOwner, normalizedTenantId, tenantSchoolName, tenantLogoUrl, tenantFaviconUrl, tenantBranding]
     );
 
     const clearSchoolThemeOverrides = useCallback(() => {

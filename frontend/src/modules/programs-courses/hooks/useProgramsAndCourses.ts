@@ -1,7 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    useCallback,
+    useEffect,
+    useMemo,
+    useRef,
+    useState,
+    type SetStateAction,
+} from 'react';
+import { useTenantContext } from '../../../app/providers/TenantProvider';
 import { ApiError } from '../../../services/api/api-error';
 import type { PaginationMeta } from '../../../types/api.types';
 import type { AuthenticatedUser } from '../../../types/auth';
+import {
+    deriveSchoolOwnerKey,
+    deriveVerifiedSchoolOwnerIdentity,
+    shouldCommitScopedOwnerResponse,
+} from '../../../utils/school-owner-scope';
 import {
     isAcademicBackendUnavailableError,
     listAcademicYears,
@@ -137,6 +150,171 @@ const DEFAULT_COURSES_QUERY: CoursesQueryState = {
     status: 'ALL',
 };
 
+interface OwnerScopedQueryState<T> {
+    ownerKey: string | null;
+    value: T;
+}
+
+interface ProgramsStreamState {
+    ownerKey: string | null;
+    items: Program[];
+    pagination: PaginationMeta | null;
+    error: CatalogFetchError | null;
+    settledKey: string | null;
+}
+
+interface CoursesStreamState {
+    ownerKey: string | null;
+    items: Course[];
+    pagination: PaginationMeta | null;
+    error: CatalogFetchError | null;
+    settledKey: string | null;
+}
+
+interface ClassesStreamState {
+    ownerKey: string | null;
+    items: AcademicClass[];
+    error: CatalogFetchError | null;
+    settledKey: string | null;
+}
+
+interface DetailState {
+    ownerKey: string | null;
+    subject: CatalogDetailSubject | null;
+    returnToProgramOwnerKey: string | null;
+    returnToProgram: Program | null;
+    isRefreshing: boolean;
+    notice: string | null;
+}
+
+interface CurriculumStreamState {
+    ownerKey: string | null;
+    items: ProgramCourse[];
+    error: CatalogFetchError | null;
+    settledKey: string | null;
+}
+
+interface YearsStreamState {
+    ownerKey: string | null;
+    items: AcademicYear[];
+    error: CatalogFetchError | null;
+    settledKey: string | null;
+}
+
+interface SectionsStreamState {
+    ownerKey: string | null;
+    items: AcademicSection[];
+    error: CatalogFetchError | null;
+    settledKey: string | null;
+}
+
+interface AssignmentsStreamState {
+    ownerKey: string | null;
+    items: TeacherCourseAssignment[];
+    error: CatalogFetchError | null;
+    settledKey: string | null;
+}
+
+interface MutationStatusState {
+    ownerKey: string | null;
+    isMutating: boolean;
+    notice: string | null;
+    error: CatalogMutationError | null;
+}
+
+interface AssignmentMutationState {
+    ownerKey: string | null;
+    isMutating: boolean;
+}
+
+const EMPTY_PROGRAMS_QUERY_STATE: OwnerScopedQueryState<ProgramsQueryState> = {
+    ownerKey: null,
+    value: DEFAULT_PROGRAMS_QUERY,
+};
+
+const EMPTY_COURSES_QUERY_STATE: OwnerScopedQueryState<CoursesQueryState> = {
+    ownerKey: null,
+    value: DEFAULT_COURSES_QUERY,
+};
+
+const EMPTY_PROGRAMS_STREAM_STATE: ProgramsStreamState = {
+    ownerKey: null,
+    items: [],
+    pagination: null,
+    error: null,
+    settledKey: null,
+};
+
+const EMPTY_COURSES_STREAM_STATE: CoursesStreamState = {
+    ownerKey: null,
+    items: [],
+    pagination: null,
+    error: null,
+    settledKey: null,
+};
+
+const EMPTY_CLASSES_STREAM_STATE: ClassesStreamState = {
+    ownerKey: null,
+    items: [],
+    error: null,
+    settledKey: null,
+};
+
+const EMPTY_DETAIL_STATE: DetailState = {
+    ownerKey: null,
+    subject: null,
+    returnToProgramOwnerKey: null,
+    returnToProgram: null,
+    isRefreshing: false,
+    notice: null,
+};
+
+const EMPTY_CURRICULUM_STREAM_STATE: CurriculumStreamState = {
+    ownerKey: null,
+    items: [],
+    error: null,
+    settledKey: null,
+};
+
+const EMPTY_YEARS_STREAM_STATE: YearsStreamState = {
+    ownerKey: null,
+    items: [],
+    error: null,
+    settledKey: null,
+};
+
+const EMPTY_SECTIONS_STREAM_STATE: SectionsStreamState = {
+    ownerKey: null,
+    items: [],
+    error: null,
+    settledKey: null,
+};
+
+const EMPTY_ASSIGNMENTS_STREAM_STATE: AssignmentsStreamState = {
+    ownerKey: null,
+    items: [],
+    error: null,
+    settledKey: null,
+};
+
+const EMPTY_MUTATION_STATUS_STATE: MutationStatusState = {
+    ownerKey: null,
+    isMutating: false,
+    notice: null,
+    error: null,
+};
+
+const EMPTY_ASSIGNMENT_MUTATION_STATE: AssignmentMutationState = {
+    ownerKey: null,
+    isMutating: false,
+};
+
+function isAbortOrCancellation(error: unknown, signal?: AbortSignal): boolean {
+    if (signal?.aborted) return true;
+    if (error instanceof ApiError && error.isCancellation) return true;
+    return error instanceof Error && error.name === 'AbortError';
+}
+
 function toFetchError(error: unknown, fallbackMessage: string): CatalogFetchError {
     return {
         isBackendUnavailable: isCatalogBackendUnavailableError(error),
@@ -159,72 +337,254 @@ export function useProgramsAndCourses(options: {
     permissions: ProgramsCoursesPermissions;
 }) {
     const { actor, tenantId, enabled, permissions } = options;
+    const { classification } = useTenantContext();
 
-    const [programsQuery, setProgramsQuery] = useState<ProgramsQueryState>(DEFAULT_PROGRAMS_QUERY);
-    const [coursesQuery, setCoursesQuery] = useState<CoursesQueryState>(DEFAULT_COURSES_QUERY);
+    const identity = useMemo(
+        () => deriveVerifiedSchoolOwnerIdentity(actor, tenantId, classification),
+        [actor, classification, tenantId]
+    );
+    const verifiedTenantId = identity?.tenantId ?? null;
+    const sessionOwnerKey = useMemo(
+        () => deriveSchoolOwnerKey(identity, enabled, 'catalog.session'),
+        [enabled, identity]
+    );
+    const programsOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                enabled && permissions.canReadPrograms,
+                'programs.read'
+            ),
+        [enabled, identity, permissions.canReadPrograms]
+    );
+    const coursesOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                enabled && permissions.canReadCourses,
+                'courses.read'
+            ),
+        [enabled, identity, permissions.canReadCourses]
+    );
+    const shouldFetchClasses =
+        enabled &&
+        Boolean(verifiedTenantId) &&
+        permissions.canReadClasses &&
+        (permissions.canReadPrograms ||
+            permissions.canCreatePrograms ||
+            permissions.canUpdatePrograms);
+    const classesOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                shouldFetchClasses,
+                `classes.read:${permissions.canReadPrograms ? 'r' : ''}${permissions.canCreatePrograms ? 'c' : ''}${permissions.canUpdatePrograms ? 'u' : ''}`
+            ),
+        [
+            identity,
+            permissions.canCreatePrograms,
+            permissions.canReadPrograms,
+            permissions.canUpdatePrograms,
+            shouldFetchClasses,
+        ]
+    );
+    const curriculumOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                enabled && permissions.canReadPrograms,
+                'programs.curriculum.read'
+            ),
+        [enabled, identity, permissions.canReadPrograms]
+    );
+    const shouldFetchYears =
+        enabled &&
+        Boolean(verifiedTenantId) &&
+        permissions.canReadYears &&
+        (permissions.canAssignProgramTeachers || permissions.canAssignStandaloneTeachers);
+    const yearsOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                shouldFetchYears,
+                `academic_years.read:${permissions.canAssignProgramTeachers ? 'p' : ''}${permissions.canAssignStandaloneTeachers ? 's' : ''}`
+            ),
+        [
+            identity,
+            permissions.canAssignProgramTeachers,
+            permissions.canAssignStandaloneTeachers,
+            shouldFetchYears,
+        ]
+    );
+    const sectionsOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                enabled && permissions.canReadSections && permissions.canAssignProgramTeachers,
+                'sections.read'
+            ),
+        [enabled, identity, permissions.canAssignProgramTeachers, permissions.canReadSections]
+    );
+    const canViewProgramAssignments =
+        permissions.canReadPrograms || permissions.canAssignProgramTeachers;
+    const programAssignmentsOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                enabled && canViewProgramAssignments,
+                `programs.assignments.read:${permissions.canReadPrograms ? 'r' : ''}${permissions.canAssignProgramTeachers ? 'a' : ''}`
+            ),
+        [
+            canViewProgramAssignments,
+            enabled,
+            identity,
+            permissions.canAssignProgramTeachers,
+            permissions.canReadPrograms,
+        ]
+    );
+    const canViewStandaloneAssignments =
+        permissions.canReadCourses || permissions.canAssignStandaloneTeachers;
+    const standaloneAssignmentsOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                enabled && canViewStandaloneAssignments,
+                `courses.assignments.read:${permissions.canReadCourses ? 'r' : ''}${permissions.canAssignStandaloneTeachers ? 'a' : ''}`
+            ),
+        [
+            canViewStandaloneAssignments,
+            enabled,
+            identity,
+            permissions.canAssignStandaloneTeachers,
+            permissions.canReadCourses,
+        ]
+    );
+    const catalogMutationScope = useMemo(
+        () =>
+            [
+                permissions.canCreatePrograms ? 'programs.create' : '',
+                permissions.canUpdatePrograms ? 'programs.update' : '',
+                permissions.canDeletePrograms ? 'programs.delete' : '',
+                permissions.canCreateCourses ? 'courses.create' : '',
+                permissions.canUpdateCourses ? 'courses.update' : '',
+                permissions.canDeleteCourses ? 'courses.delete' : '',
+            ]
+                .filter(Boolean)
+                .join('|') || 'catalog.mutations.none',
+        [
+            permissions.canCreateCourses,
+            permissions.canCreatePrograms,
+            permissions.canDeleteCourses,
+            permissions.canDeletePrograms,
+            permissions.canUpdateCourses,
+            permissions.canUpdatePrograms,
+        ]
+    );
+    const catalogMutationOwnerKey = useMemo(
+        () => deriveSchoolOwnerKey(identity, enabled, catalogMutationScope),
+        [catalogMutationScope, enabled, identity]
+    );
+    const curriculumMutationOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                enabled && permissions.canAssignCourses,
+                'programs.assign_courses'
+            ),
+        [enabled, identity, permissions.canAssignCourses]
+    );
+    const programAssignMutationOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                enabled && permissions.canAssignProgramTeachers,
+                'programs.assign_teachers'
+            ),
+        [enabled, identity, permissions.canAssignProgramTeachers]
+    );
+    const standaloneAssignMutationOwnerKey = useMemo(
+        () =>
+            deriveSchoolOwnerKey(
+                identity,
+                enabled && permissions.canAssignStandaloneTeachers,
+                'courses.assign_teachers'
+            ),
+        [enabled, identity, permissions.canAssignStandaloneTeachers]
+    );
+
+    const [programsQueryState, setProgramsQueryState] = useState<
+        OwnerScopedQueryState<ProgramsQueryState>
+    >(EMPTY_PROGRAMS_QUERY_STATE);
+    const [coursesQueryState, setCoursesQueryState] = useState<
+        OwnerScopedQueryState<CoursesQueryState>
+    >(EMPTY_COURSES_QUERY_STATE);
 
     const [programsReload, setProgramsReload] = useState(0);
     const [coursesReload, setCoursesReload] = useState(0);
     const [classesReload, setClassesReload] = useState(0);
 
-    const [programs, setPrograms] = useState<Program[]>([]);
-    const [programsPagination, setProgramsPagination] = useState<PaginationMeta | null>(null);
-    const [programsError, setProgramsError] = useState<CatalogFetchError | null>(null);
-    const [settledProgramsKey, setSettledProgramsKey] = useState<string | null>(null);
+    const [programsState, setProgramsState] = useState<ProgramsStreamState>(
+        EMPTY_PROGRAMS_STREAM_STATE
+    );
+    const [coursesState, setCoursesState] = useState<CoursesStreamState>(
+        EMPTY_COURSES_STREAM_STATE
+    );
+    const [classesState, setClassesState] = useState<ClassesStreamState>(
+        EMPTY_CLASSES_STREAM_STATE
+    );
 
-    const [courses, setCourses] = useState<Course[]>([]);
-    const [coursesPagination, setCoursesPagination] = useState<PaginationMeta | null>(null);
-    const [coursesError, setCoursesError] = useState<CatalogFetchError | null>(null);
-    const [settledCoursesKey, setSettledCoursesKey] = useState<string | null>(null);
-
-    const [classes, setClasses] = useState<AcademicClass[]>([]);
-    const [classesError, setClassesError] = useState<CatalogFetchError | null>(null);
-    const [settledClassesKey, setSettledClassesKey] = useState<string | null>(null);
-
-    const [detailSubject, setDetailSubject] = useState<CatalogDetailSubject | null>(null);
-    const [returnToProgram, setReturnToProgram] = useState<Program | null>(null);
-    const [isDetailRefreshing, setIsDetailRefreshing] = useState(false);
-    const [detailNotice, setDetailNotice] = useState<string | null>(null);
+    const [detailState, setDetailState] = useState<DetailState>(EMPTY_DETAIL_STATE);
 
     const [curriculumReload, setCurriculumReload] = useState(0);
-    const [programCourses, setProgramCourses] = useState<ProgramCourse[]>([]);
-    const [curriculumError, setCurriculumError] = useState<CatalogFetchError | null>(null);
-    const [settledCurriculumKey, setSettledCurriculumKey] = useState<string | null>(null);
-    const [isCurriculumMutating, setIsCurriculumMutating] = useState(false);
-    const [curriculumMutationNotice, setCurriculumMutationNotice] = useState<string | null>(null);
-    const [curriculumMutationError, setCurriculumMutationError] =
-        useState<CatalogMutationError | null>(null);
-
-    const [isMutating, setIsMutating] = useState(false);
-    const [mutationNotice, setMutationNotice] = useState<string | null>(null);
-    const [mutationError, setMutationError] = useState<CatalogMutationError | null>(null);
+    const [curriculumState, setCurriculumState] = useState<CurriculumStreamState>(
+        EMPTY_CURRICULUM_STREAM_STATE
+    );
+    const [curriculumMutationState, setCurriculumMutationState] = useState<MutationStatusState>(
+        EMPTY_MUTATION_STATUS_STATE
+    );
+    const [catalogMutationState, setCatalogMutationState] = useState<MutationStatusState>(
+        EMPTY_MUTATION_STATUS_STATE
+    );
 
     // Step 5.9.3: Academic lookups & Teacher Assignment state
     const [yearsReload, setYearsReload] = useState(0);
-    const [academicYears, setAcademicYears] = useState<AcademicYear[]>([]);
-    const [yearsError, setYearsError] = useState<CatalogFetchError | null>(null);
-    const [settledYearsKey, setSettledYearsKey] = useState<string | null>(null);
+    const [yearsState, setYearsState] = useState<YearsStreamState>(EMPTY_YEARS_STREAM_STATE);
 
     const [sectionsReload, setSectionsReload] = useState(0);
-    const [programSections, setProgramSections] = useState<AcademicSection[]>([]);
-    const [sectionsError, setSectionsError] = useState<CatalogFetchError | null>(null);
-    const [settledSectionsKey, setSettledSectionsKey] = useState<string | null>(null);
+    const [sectionsState, setSectionsState] = useState<SectionsStreamState>(
+        EMPTY_SECTIONS_STREAM_STATE
+    );
 
     const [programAssignmentsReload, setProgramAssignmentsReload] = useState(0);
-    const [programAssignments, setProgramAssignments] = useState<TeacherCourseAssignment[]>([]);
-    const [programAssignmentsError, setProgramAssignmentsError] =
-        useState<CatalogFetchError | null>(null);
-    const [settledProgramAssignmentsKey, setSettledProgramAssignmentsKey] =
-        useState<string | null>(null);
+    const [programAssignmentsState, setProgramAssignmentsState] =
+        useState<AssignmentsStreamState>(EMPTY_ASSIGNMENTS_STREAM_STATE);
 
     const [standaloneAssignmentsReload, setStandaloneAssignmentsReload] = useState(0);
-    const [standaloneAssignments, setStandaloneAssignments] = useState<TeacherCourseAssignment[]>([]);
-    const [standaloneAssignmentsError, setStandaloneAssignmentsError] =
-        useState<CatalogFetchError | null>(null);
-    const [settledStandaloneAssignmentsKey, setSettledStandaloneAssignmentsKey] =
-        useState<string | null>(null);
+    const [standaloneAssignmentsState, setStandaloneAssignmentsState] =
+        useState<AssignmentsStreamState>(EMPTY_ASSIGNMENTS_STREAM_STATE);
 
-    const [isAssignmentMutating, setIsAssignmentMutating] = useState(false);
+    const [assignmentMutationState, setAssignmentMutationState] =
+        useState<AssignmentMutationState>(EMPTY_ASSIGNMENT_MUTATION_STATE);
+
+    const activeSessionOwnerRef = useRef<string | null>(sessionOwnerKey);
+    const activeProgramsOwnerRef = useRef<string | null>(programsOwnerKey);
+    const activeCoursesOwnerRef = useRef<string | null>(coursesOwnerKey);
+    const activeClassesOwnerRef = useRef<string | null>(classesOwnerKey);
+    const activeCurriculumOwnerRef = useRef<string | null>(curriculumOwnerKey);
+    const activeYearsOwnerRef = useRef<string | null>(yearsOwnerKey);
+    const activeSectionsOwnerRef = useRef<string | null>(sectionsOwnerKey);
+    const activeProgramAssignmentsOwnerRef = useRef<string | null>(programAssignmentsOwnerKey);
+    const activeStandaloneAssignmentsOwnerRef = useRef<string | null>(
+        standaloneAssignmentsOwnerKey
+    );
+    const activeCatalogMutationOwnerRef = useRef<string | null>(catalogMutationOwnerKey);
+    const activeCurriculumMutationOwnerRef = useRef<string | null>(curriculumMutationOwnerKey);
+    const activeProgramAssignMutationOwnerRef = useRef<string | null>(
+        programAssignMutationOwnerKey
+    );
+    const activeStandaloneAssignMutationOwnerRef = useRef<string | null>(
+        standaloneAssignMutationOwnerKey
+    );
 
     const programsVersionRef = useRef(0);
     const coursesVersionRef = useRef(0);
@@ -235,17 +595,332 @@ export function useProgramsAndCourses(options: {
     const programAssignmentsVersionRef = useRef(0);
     const standaloneAssignmentsVersionRef = useRef(0);
     const detailAbortRef = useRef<AbortController | null>(null);
+    const detailKindRef = useRef<'program' | 'course' | null>(null);
     const detailSeqRef = useRef(0);
-    const isMutatingRef = useRef(false);
-    const isCurriculumMutatingRef = useRef(false);
-    const isAssignmentMutatingRef = useRef(false);
+    const inFlightCatalogMutationOwnerRef = useRef<string | null>(null);
+    const inFlightCurriculumMutationOwnerRef = useRef<string | null>(null);
+    const inFlightAssignmentMutationOwnerRef = useRef<string | null>(null);
+
+    const programsQuery = useMemo(
+        () =>
+            programsOwnerKey && programsQueryState.ownerKey === programsOwnerKey
+                ? programsQueryState.value
+                : DEFAULT_PROGRAMS_QUERY,
+        [programsOwnerKey, programsQueryState]
+    );
+    const coursesQuery = useMemo(
+        () =>
+            coursesOwnerKey && coursesQueryState.ownerKey === coursesOwnerKey
+                ? coursesQueryState.value
+                : DEFAULT_COURSES_QUERY,
+        [coursesOwnerKey, coursesQueryState]
+    );
+
+    const setProgramsQuery = useCallback((updater: SetStateAction<ProgramsQueryState>) => {
+        const currentOwner = activeProgramsOwnerRef.current;
+        if (!currentOwner) return;
+        setProgramsQueryState((prev) => {
+            const base =
+                prev.ownerKey === currentOwner ? prev.value : DEFAULT_PROGRAMS_QUERY;
+            const next = typeof updater === 'function' ? updater(base) : updater;
+            return { ownerKey: currentOwner, value: next };
+        });
+    }, []);
+
+    const setCoursesQuery = useCallback((updater: SetStateAction<CoursesQueryState>) => {
+        const currentOwner = activeCoursesOwnerRef.current;
+        if (!currentOwner) return;
+        setCoursesQueryState((prev) => {
+            const base =
+                prev.ownerKey === currentOwner ? prev.value : DEFAULT_COURSES_QUERY;
+            const next = typeof updater === 'function' ? updater(base) : updater;
+            return { ownerKey: currentOwner, value: next };
+        });
+    }, []);
+
+    useEffect(() => {
+        activeSessionOwnerRef.current = sessionOwnerKey;
+        const leavingOwnerKey = sessionOwnerKey;
+        return () => {
+            if (activeSessionOwnerRef.current === leavingOwnerKey) {
+                activeSessionOwnerRef.current = null;
+            }
+            detailAbortRef.current?.abort();
+            detailKindRef.current = null;
+            detailSeqRef.current += 1;
+        };
+    }, [sessionOwnerKey]);
+
+    useEffect(() => {
+        activeProgramsOwnerRef.current = programsOwnerKey;
+        const leavingOwnerKey = programsOwnerKey;
+        return () => {
+            if (activeProgramsOwnerRef.current === leavingOwnerKey) {
+                activeProgramsOwnerRef.current = null;
+            }
+            programsVersionRef.current += 1;
+            if (detailKindRef.current === 'program') {
+                detailAbortRef.current?.abort();
+                detailKindRef.current = null;
+                detailSeqRef.current += 1;
+            }
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setProgramsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_PROGRAMS_STREAM_STATE : prev
+                    );
+                    setProgramsQueryState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_PROGRAMS_QUERY_STATE : prev
+                    );
+                    setDetailState((prev) => {
+                        if (prev.subject?.kind === 'program' && prev.ownerKey === leavingOwnerKey) {
+                            return EMPTY_DETAIL_STATE;
+                        }
+                        if (prev.returnToProgramOwnerKey === leavingOwnerKey) {
+                            return { ...prev, returnToProgramOwnerKey: null, returnToProgram: null };
+                        }
+                        return prev;
+                    });
+                });
+            }
+        };
+    }, [programsOwnerKey]);
+
+    useEffect(() => {
+        activeCoursesOwnerRef.current = coursesOwnerKey;
+        const leavingOwnerKey = coursesOwnerKey;
+        return () => {
+            if (activeCoursesOwnerRef.current === leavingOwnerKey) {
+                activeCoursesOwnerRef.current = null;
+            }
+            coursesVersionRef.current += 1;
+            if (detailKindRef.current === 'course') {
+                detailAbortRef.current?.abort();
+                detailKindRef.current = null;
+                detailSeqRef.current += 1;
+            }
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setCoursesState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_COURSES_STREAM_STATE : prev
+                    );
+                    setCoursesQueryState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_COURSES_QUERY_STATE : prev
+                    );
+                    setDetailState((prev) =>
+                        prev.subject?.kind === 'course' && prev.ownerKey === leavingOwnerKey
+                            ? EMPTY_DETAIL_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [coursesOwnerKey]);
+
+    useEffect(() => {
+        activeClassesOwnerRef.current = classesOwnerKey;
+        const leavingOwnerKey = classesOwnerKey;
+        return () => {
+            if (activeClassesOwnerRef.current === leavingOwnerKey) {
+                activeClassesOwnerRef.current = null;
+            }
+            classesVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setClassesState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_CLASSES_STREAM_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [classesOwnerKey]);
+
+    useEffect(() => {
+        activeCurriculumOwnerRef.current = curriculumOwnerKey;
+        const leavingOwnerKey = curriculumOwnerKey;
+        return () => {
+            if (activeCurriculumOwnerRef.current === leavingOwnerKey) {
+                activeCurriculumOwnerRef.current = null;
+            }
+            curriculumVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setCurriculumState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? EMPTY_CURRICULUM_STREAM_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [curriculumOwnerKey]);
+
+    useEffect(() => {
+        activeYearsOwnerRef.current = yearsOwnerKey;
+        const leavingOwnerKey = yearsOwnerKey;
+        return () => {
+            if (activeYearsOwnerRef.current === leavingOwnerKey) {
+                activeYearsOwnerRef.current = null;
+            }
+            yearsVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setYearsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_YEARS_STREAM_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [yearsOwnerKey]);
+
+    useEffect(() => {
+        activeSectionsOwnerRef.current = sectionsOwnerKey;
+        const leavingOwnerKey = sectionsOwnerKey;
+        return () => {
+            if (activeSectionsOwnerRef.current === leavingOwnerKey) {
+                activeSectionsOwnerRef.current = null;
+            }
+            sectionsVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setSectionsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_SECTIONS_STREAM_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [sectionsOwnerKey]);
+
+    useEffect(() => {
+        activeProgramAssignmentsOwnerRef.current = programAssignmentsOwnerKey;
+        const leavingOwnerKey = programAssignmentsOwnerKey;
+        return () => {
+            if (activeProgramAssignmentsOwnerRef.current === leavingOwnerKey) {
+                activeProgramAssignmentsOwnerRef.current = null;
+            }
+            programAssignmentsVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setProgramAssignmentsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? EMPTY_ASSIGNMENTS_STREAM_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [programAssignmentsOwnerKey]);
+
+    useEffect(() => {
+        activeStandaloneAssignmentsOwnerRef.current = standaloneAssignmentsOwnerKey;
+        const leavingOwnerKey = standaloneAssignmentsOwnerKey;
+        return () => {
+            if (activeStandaloneAssignmentsOwnerRef.current === leavingOwnerKey) {
+                activeStandaloneAssignmentsOwnerRef.current = null;
+            }
+            standaloneAssignmentsVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setStandaloneAssignmentsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? EMPTY_ASSIGNMENTS_STREAM_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [standaloneAssignmentsOwnerKey]);
+
+    useEffect(() => {
+        activeCatalogMutationOwnerRef.current = catalogMutationOwnerKey;
+        const leavingOwnerKey = catalogMutationOwnerKey;
+        return () => {
+            if (activeCatalogMutationOwnerRef.current === leavingOwnerKey) {
+                activeCatalogMutationOwnerRef.current = null;
+            }
+            if (inFlightCatalogMutationOwnerRef.current === leavingOwnerKey) {
+                inFlightCatalogMutationOwnerRef.current = null;
+            }
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setCatalogMutationState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_MUTATION_STATUS_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [catalogMutationOwnerKey]);
+
+    useEffect(() => {
+        activeCurriculumMutationOwnerRef.current = curriculumMutationOwnerKey;
+        const leavingOwnerKey = curriculumMutationOwnerKey;
+        return () => {
+            if (activeCurriculumMutationOwnerRef.current === leavingOwnerKey) {
+                activeCurriculumMutationOwnerRef.current = null;
+            }
+            if (inFlightCurriculumMutationOwnerRef.current === leavingOwnerKey) {
+                inFlightCurriculumMutationOwnerRef.current = null;
+            }
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setCurriculumMutationState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_MUTATION_STATUS_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [curriculumMutationOwnerKey]);
+
+    useEffect(() => {
+        activeProgramAssignMutationOwnerRef.current = programAssignMutationOwnerKey;
+        const leavingOwnerKey = programAssignMutationOwnerKey;
+        return () => {
+            if (activeProgramAssignMutationOwnerRef.current === leavingOwnerKey) {
+                activeProgramAssignMutationOwnerRef.current = null;
+            }
+            if (inFlightAssignmentMutationOwnerRef.current === leavingOwnerKey) {
+                inFlightAssignmentMutationOwnerRef.current = null;
+            }
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setAssignmentMutationState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? EMPTY_ASSIGNMENT_MUTATION_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [programAssignMutationOwnerKey]);
+
+    useEffect(() => {
+        activeStandaloneAssignMutationOwnerRef.current = standaloneAssignMutationOwnerKey;
+        const leavingOwnerKey = standaloneAssignMutationOwnerKey;
+        return () => {
+            if (activeStandaloneAssignMutationOwnerRef.current === leavingOwnerKey) {
+                activeStandaloneAssignMutationOwnerRef.current = null;
+            }
+            if (inFlightAssignmentMutationOwnerRef.current === leavingOwnerKey) {
+                inFlightAssignmentMutationOwnerRef.current = null;
+            }
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setAssignmentMutationState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? EMPTY_ASSIGNMENT_MUTATION_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [standaloneAssignMutationOwnerKey]);
 
     // Fetch Programs Directory
     const programsLoadKey =
-        enabled && tenantId && actor && permissions.canReadPrograms
+        programsOwnerKey && verifiedTenantId && actor
             ? JSON.stringify({
                   scope: 'programs',
-                  tenantId,
+                  ownerKey: programsOwnerKey,
                   reload: programsReload,
                   page: programsQuery.page,
                   limit: programsQuery.limit,
@@ -256,10 +931,11 @@ export function useProgramsAndCourses(options: {
             : null;
 
     useEffect(() => {
-        if (!programsLoadKey || !tenantId || !actor) return;
+        if (!programsLoadKey || !programsOwnerKey || !verifiedTenantId || !actor) return;
 
         const controller = new AbortController();
         const version = ++programsVersionRef.current;
+        const capturedOwner = programsOwnerKey;
 
         listPrograms(
             {
@@ -273,35 +949,61 @@ export function useProgramsAndCourses(options: {
                     : {}),
                 ...(programsQuery.status !== 'ALL' ? { status: programsQuery.status } : {}),
             },
-            tenantId,
+            verifiedTenantId,
             actor,
             controller.signal
         )
             .then((res) => {
-                if (version !== programsVersionRef.current) return;
-                setPrograms(res.items);
-                setProgramsPagination(res.pagination);
-                setProgramsError(null);
-                setSettledProgramsKey(programsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeProgramsOwnerRef.current,
+                        capturedOwner,
+                        programsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setProgramsState({
+                    ownerKey: capturedOwner,
+                    items: res.items,
+                    pagination: res.pagination,
+                    error: null,
+                    settledKey: programsLoadKey,
+                });
             })
             .catch((error: unknown) => {
-                if (version !== programsVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setPrograms([]);
-                setProgramsPagination(null);
-                setProgramsError(toFetchError(error, 'Unable to load school programs.'));
-                setSettledProgramsKey(programsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeProgramsOwnerRef.current,
+                        capturedOwner,
+                        programsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                setProgramsState({
+                    ownerKey: capturedOwner,
+                    items: [],
+                    pagination: null,
+                    error: toFetchError(error, 'Unable to load school programs.'),
+                    settledKey: programsLoadKey,
+                });
             });
 
         return () => controller.abort();
-    }, [actor, programsLoadKey, programsQuery, tenantId]);
+    }, [actor, programsLoadKey, programsOwnerKey, programsQuery, verifiedTenantId]);
 
     // Fetch Courses Catalog
     const coursesLoadKey =
-        enabled && tenantId && actor && permissions.canReadCourses
+        coursesOwnerKey && verifiedTenantId && actor
             ? JSON.stringify({
                   scope: 'courses',
-                  tenantId,
+                  ownerKey: coursesOwnerKey,
                   reload: coursesReload,
                   page: coursesQuery.page,
                   limit: coursesQuery.limit,
@@ -312,10 +1014,11 @@ export function useProgramsAndCourses(options: {
             : null;
 
     useEffect(() => {
-        if (!coursesLoadKey || !tenantId || !actor) return;
+        if (!coursesLoadKey || !coursesOwnerKey || !verifiedTenantId || !actor) return;
 
         const controller = new AbortController();
         const version = ++coursesVersionRef.current;
+        const capturedOwner = coursesOwnerKey;
 
         listCourses(
             {
@@ -331,189 +1034,385 @@ export function useProgramsAndCourses(options: {
                       : {}),
                 ...(coursesQuery.status !== 'ALL' ? { status: coursesQuery.status } : {}),
             },
-            tenantId,
+            verifiedTenantId,
             actor,
             controller.signal
         )
             .then((res) => {
-                if (version !== coursesVersionRef.current) return;
-                setCourses(res.items);
-                setCoursesPagination(res.pagination);
-                setCoursesError(null);
-                setSettledCoursesKey(coursesLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeCoursesOwnerRef.current,
+                        capturedOwner,
+                        coursesVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setCoursesState({
+                    ownerKey: capturedOwner,
+                    items: res.items,
+                    pagination: res.pagination,
+                    error: null,
+                    settledKey: coursesLoadKey,
+                });
             })
             .catch((error: unknown) => {
-                if (version !== coursesVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setCourses([]);
-                setCoursesPagination(null);
-                setCoursesError(toFetchError(error, 'Unable to load school courses.'));
-                setSettledCoursesKey(coursesLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeCoursesOwnerRef.current,
+                        capturedOwner,
+                        coursesVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                setCoursesState({
+                    ownerKey: capturedOwner,
+                    items: [],
+                    pagination: null,
+                    error: toFetchError(error, 'Unable to load school courses.'),
+                    settledKey: coursesLoadKey,
+                });
             });
 
         return () => controller.abort();
-    }, [actor, coursesLoadKey, coursesQuery, tenantId]);
+    }, [actor, coursesLoadKey, coursesOwnerKey, coursesQuery, verifiedTenantId]);
 
     // Fetch Academic Classes from Step 5.6 (only when classes.read is present and needed for Programs)
-    const shouldFetchClasses =
-        enabled &&
-        Boolean(tenantId) &&
-        permissions.canReadClasses &&
-        (permissions.canReadPrograms ||
-            permissions.canCreatePrograms ||
-            permissions.canUpdatePrograms);
-
-    const classesLoadKey = shouldFetchClasses && tenantId ? `${tenantId}:${classesReload}` : null;
+    const classesLoadKey =
+        classesOwnerKey && verifiedTenantId ? `${classesOwnerKey}:${classesReload}` : null;
 
     useEffect(() => {
-        if (!classesLoadKey || !tenantId) return;
+        if (!classesLoadKey || !classesOwnerKey || !verifiedTenantId) return;
 
         const controller = new AbortController();
         const version = ++classesVersionRef.current;
+        const capturedOwner = classesOwnerKey;
 
-        listClasses(tenantId, controller.signal)
+        listClasses(verifiedTenantId, controller.signal)
             .then((res) => {
-                if (version !== classesVersionRef.current) return;
-                setClasses(res.classes);
-                setClassesError(null);
-                setSettledClassesKey(classesLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeClassesOwnerRef.current,
+                        capturedOwner,
+                        classesVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setClassesState({
+                    ownerKey: capturedOwner,
+                    items: res.classes,
+                    error: null,
+                    settledKey: classesLoadKey,
+                });
             })
             .catch((error: unknown) => {
-                if (version !== classesVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setClasses([]);
-                setClassesError({
-                    isBackendUnavailable: isAcademicBackendUnavailableError(error),
-                    message:
-                        error instanceof Error && error.message
-                            ? error.message
-                            : 'Unable to load Academic Classes.',
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeClassesOwnerRef.current,
+                        capturedOwner,
+                        classesVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                setClassesState({
+                    ownerKey: capturedOwner,
+                    items: [],
+                    error: {
+                        isBackendUnavailable: isAcademicBackendUnavailableError(error),
+                        message:
+                            error instanceof Error && error.message
+                                ? error.message
+                                : 'Unable to load Academic Classes.',
+                    },
+                    settledKey: classesLoadKey,
                 });
-                setSettledClassesKey(classesLoadKey);
             });
 
         return () => controller.abort();
-    }, [classesLoadKey, tenantId]);
+    }, [classesLoadKey, classesOwnerKey, verifiedTenantId]);
+
+    const isProgramsOwned = Boolean(
+        programsOwnerKey && programsState.ownerKey === programsOwnerKey
+    );
+    const isCoursesOwned = Boolean(coursesOwnerKey && coursesState.ownerKey === coursesOwnerKey);
+    const isClassesOwned = Boolean(classesOwnerKey && classesState.ownerKey === classesOwnerKey);
 
     const effectivePrograms = useMemo(
-        () => (enabled && permissions.canReadPrograms ? programs : []),
-        [enabled, permissions.canReadPrograms, programs]
+        () => (isProgramsOwned ? programsState.items : []),
+        [isProgramsOwned, programsState.items]
     );
-    const effectiveCourses = useMemo(
-        () => (enabled && permissions.canReadCourses ? courses : []),
-        [enabled, permissions.canReadCourses, courses]
+    const effectiveProgramsPagination = useMemo(
+        () => (isProgramsOwned ? programsState.pagination : null),
+        [isProgramsOwned, programsState.pagination]
     );
-    const effectiveClasses = useMemo(
-        () => (shouldFetchClasses ? classes : []),
-        [classes, shouldFetchClasses]
+    const effectiveProgramsError = useMemo(
+        () => (isProgramsOwned ? programsState.error : null),
+        [isProgramsOwned, programsState.error]
     );
 
-    const isLoadingPrograms = Boolean(programsLoadKey && settledProgramsKey !== programsLoadKey);
-    const isLoadingCourses = Boolean(coursesLoadKey && settledCoursesKey !== coursesLoadKey);
-    const isLoadingClasses = Boolean(classesLoadKey && settledClassesKey !== classesLoadKey);
+    const effectiveCourses = useMemo(
+        () => (isCoursesOwned ? coursesState.items : []),
+        [coursesState.items, isCoursesOwned]
+    );
+    const effectiveCoursesPagination = useMemo(
+        () => (isCoursesOwned ? coursesState.pagination : null),
+        [coursesState.pagination, isCoursesOwned]
+    );
+    const effectiveCoursesError = useMemo(
+        () => (isCoursesOwned ? coursesState.error : null),
+        [coursesState.error, isCoursesOwned]
+    );
+
+    const effectiveClasses = useMemo(
+        () => (isClassesOwned ? classesState.items : []),
+        [classesState.items, isClassesOwned]
+    );
+    const effectiveClassesError = useMemo(
+        () => (isClassesOwned ? classesState.error : null),
+        [classesState.error, isClassesOwned]
+    );
+
+    const isLoadingPrograms = Boolean(
+        programsLoadKey && (!isProgramsOwned || programsState.settledKey !== programsLoadKey)
+    );
+    const isLoadingCourses = Boolean(
+        coursesLoadKey && (!isCoursesOwned || coursesState.settledKey !== coursesLoadKey)
+    );
+    const isLoadingClasses = Boolean(
+        classesLoadKey && (!isClassesOwned || classesState.settledKey !== classesLoadKey)
+    );
     const classesLoadedSuccessfully = Boolean(
-        classesLoadKey && settledClassesKey === classesLoadKey && !classesError
+        classesLoadKey &&
+            isClassesOwned &&
+            classesState.settledKey === classesLoadKey &&
+            !classesState.error
     );
 
     const reloadPrograms = useCallback(() => {
+        if (!activeProgramsOwnerRef.current) return;
         setProgramsReload((c) => c + 1);
     }, []);
     const reloadCourses = useCallback(() => {
+        if (!activeCoursesOwnerRef.current) return;
         setCoursesReload((c) => c + 1);
     }, []);
     const reloadClasses = useCallback(() => {
+        if (!activeClassesOwnerRef.current) return;
         setClassesReload((c) => c + 1);
     }, []);
     const reloadAll = useCallback(() => {
-        setProgramsReload((c) => c + 1);
-        setCoursesReload((c) => c + 1);
-        setClassesReload((c) => c + 1);
+        if (activeProgramsOwnerRef.current) {
+            setProgramsReload((c) => c + 1);
+        }
+        if (activeCoursesOwnerRef.current) {
+            setCoursesReload((c) => c + 1);
+        }
+        if (activeClassesOwnerRef.current) {
+            setClassesReload((c) => c + 1);
+        }
     }, []);
+
+    const detailSubject = useMemo(() => {
+        if (!detailState.subject || !detailState.ownerKey) return null;
+        if (detailState.subject.kind === 'program') {
+            return programsOwnerKey && detailState.ownerKey === programsOwnerKey
+                ? detailState.subject
+                : null;
+        }
+        return coursesOwnerKey && detailState.ownerKey === coursesOwnerKey
+            ? detailState.subject
+            : null;
+    }, [coursesOwnerKey, detailState.ownerKey, detailState.subject, programsOwnerKey]);
+
+    const returnToProgram = useMemo(
+        () =>
+            detailSubject &&
+            programsOwnerKey &&
+            detailState.returnToProgramOwnerKey === programsOwnerKey
+                ? detailState.returnToProgram
+                : null,
+        [
+            detailState.returnToProgram,
+            detailState.returnToProgramOwnerKey,
+            detailSubject,
+            programsOwnerKey,
+        ]
+    );
+
+    const isDetailRefreshing = detailSubject ? detailState.isRefreshing : false;
+    const detailNotice = detailSubject ? detailState.notice : null;
 
     // Fetch Program Curriculum Courses when viewing a Program
     const activeDetailProgramId =
         detailSubject?.kind === 'program' ? detailSubject.record.id : null;
     const curriculumLoadKey =
-        enabled && tenantId && actor && permissions.canReadPrograms && activeDetailProgramId
-            ? `${tenantId}:${activeDetailProgramId}:${curriculumReload}`
+        curriculumOwnerKey && verifiedTenantId && actor && activeDetailProgramId
+            ? `${curriculumOwnerKey}:${activeDetailProgramId}:${curriculumReload}`
             : null;
 
     useEffect(() => {
-        if (!curriculumLoadKey || !tenantId || !actor || !activeDetailProgramId) return;
+        if (
+            !curriculumLoadKey ||
+            !curriculumOwnerKey ||
+            !verifiedTenantId ||
+            !actor ||
+            !activeDetailProgramId
+        ) {
+            return;
+        }
 
         const controller = new AbortController();
         const version = ++curriculumVersionRef.current;
+        const capturedOwner = curriculumOwnerKey;
 
-        listProgramCourses(activeDetailProgramId, tenantId, actor, controller.signal)
+        listProgramCourses(activeDetailProgramId, verifiedTenantId, actor, controller.signal)
             .then((res) => {
-                if (version !== curriculumVersionRef.current) return;
-                setProgramCourses(res.items);
-                setCurriculumError(null);
-                setSettledCurriculumKey(curriculumLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeCurriculumOwnerRef.current,
+                        capturedOwner,
+                        curriculumVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setCurriculumState({
+                    ownerKey: capturedOwner,
+                    items: res.items,
+                    error: null,
+                    settledKey: curriculumLoadKey,
+                });
             })
             .catch((error: unknown) => {
-                if (version !== curriculumVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setProgramCourses([]);
-                setCurriculumError(
-                    toFetchError(error, 'Unable to load courses linked to this program.')
-                );
-                setSettledCurriculumKey(curriculumLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeCurriculumOwnerRef.current,
+                        capturedOwner,
+                        curriculumVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                setCurriculumState({
+                    ownerKey: capturedOwner,
+                    items: [],
+                    error: toFetchError(error, 'Unable to load courses linked to this program.'),
+                    settledKey: curriculumLoadKey,
+                });
             });
 
         return () => controller.abort();
-    }, [activeDetailProgramId, actor, curriculumLoadKey, tenantId]);
+    }, [activeDetailProgramId, actor, curriculumLoadKey, curriculumOwnerKey, verifiedTenantId]);
 
+    const isCurriculumOwned = Boolean(
+        activeDetailProgramId &&
+            curriculumOwnerKey &&
+            curriculumState.ownerKey === curriculumOwnerKey
+    );
     const effectiveProgramCourses = useMemo(
-        () => (activeDetailProgramId && permissions.canReadPrograms ? programCourses : []),
-        [activeDetailProgramId, permissions.canReadPrograms, programCourses]
+        () => (isCurriculumOwned ? curriculumState.items : []),
+        [curriculumState.items, isCurriculumOwned]
+    );
+    const effectiveCurriculumError = useMemo(
+        () => (isCurriculumOwned ? curriculumState.error : null),
+        [curriculumState.error, isCurriculumOwned]
     );
     const isLoadingCurriculum = Boolean(
-        curriculumLoadKey && settledCurriculumKey !== curriculumLoadKey
+        curriculumLoadKey && (!isCurriculumOwned || curriculumState.settledKey !== curriculumLoadKey)
     );
 
     const reloadProgramCurriculum = useCallback(() => {
+        if (!activeCurriculumOwnerRef.current) return;
         setCurriculumReload((c) => c + 1);
     }, []);
 
     // Fetch Academic Years from Step 5.6 (strictly gated on academic_years.read + teacher assignment access)
-    const shouldFetchYears =
-        enabled &&
-        Boolean(tenantId) &&
-        permissions.canReadYears &&
-        (permissions.canAssignProgramTeachers || permissions.canAssignStandaloneTeachers);
-    const yearsLoadKey = shouldFetchYears && tenantId ? `${tenantId}:${yearsReload}` : null;
+    const yearsLoadKey =
+        yearsOwnerKey && verifiedTenantId ? `${yearsOwnerKey}:${yearsReload}` : null;
 
     useEffect(() => {
-        if (!yearsLoadKey || !tenantId) return;
+        if (!yearsLoadKey || !yearsOwnerKey || !verifiedTenantId) return;
 
         const controller = new AbortController();
         const version = ++yearsVersionRef.current;
+        const capturedOwner = yearsOwnerKey;
 
-        listAcademicYears(tenantId, controller.signal)
+        listAcademicYears(verifiedTenantId, controller.signal)
             .then((res) => {
-                if (version !== yearsVersionRef.current) return;
-                setAcademicYears(res.academicYears);
-                setYearsError(null);
-                setSettledYearsKey(yearsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeYearsOwnerRef.current,
+                        capturedOwner,
+                        yearsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setYearsState({
+                    ownerKey: capturedOwner,
+                    items: res.academicYears,
+                    error: null,
+                    settledKey: yearsLoadKey,
+                });
             })
             .catch((error: unknown) => {
-                if (version !== yearsVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setAcademicYears([]);
-                setYearsError(toFetchError(error, 'Unable to load academic years.'));
-                setSettledYearsKey(yearsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeYearsOwnerRef.current,
+                        capturedOwner,
+                        yearsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                setYearsState({
+                    ownerKey: capturedOwner,
+                    items: [],
+                    error: toFetchError(error, 'Unable to load academic years.'),
+                    settledKey: yearsLoadKey,
+                });
             });
 
         return () => controller.abort();
-    }, [tenantId, yearsLoadKey]);
+    }, [verifiedTenantId, yearsLoadKey, yearsOwnerKey]);
 
+    const isYearsOwned = Boolean(yearsOwnerKey && yearsState.ownerKey === yearsOwnerKey);
     const effectiveAcademicYears = useMemo(
-        () => (shouldFetchYears ? academicYears : []),
-        [academicYears, shouldFetchYears]
+        () => (isYearsOwned ? yearsState.items : []),
+        [isYearsOwned, yearsState.items]
     );
-    const isLoadingYears = Boolean(yearsLoadKey && settledYearsKey !== yearsLoadKey);
+    const effectiveYearsError = useMemo(
+        () => (isYearsOwned ? yearsState.error : null),
+        [isYearsOwned, yearsState.error]
+    );
+    const isLoadingYears = Boolean(
+        yearsLoadKey && (!isYearsOwned || yearsState.settledKey !== yearsLoadKey)
+    );
     const reloadAcademicYears = useCallback(() => {
+        if (!activeYearsOwnerRef.current) return;
         setYearsReload((c) => c + 1);
     }, []);
 
@@ -522,108 +1421,196 @@ export function useProgramsAndCourses(options: {
         detailSubject?.kind === 'program' && detailSubject.record.programType === 'GRADE_BASED'
             ? detailSubject.record.academicClassId ?? null
             : null;
-    const shouldFetchSections =
-        enabled &&
-        Boolean(tenantId) &&
-        permissions.canReadSections &&
-        permissions.canAssignProgramTeachers &&
-        Boolean(activeGradeProgramClassId);
     const sectionsLoadKey =
-        shouldFetchSections && tenantId && activeGradeProgramClassId
-            ? `${tenantId}:${activeGradeProgramClassId}:${sectionsReload}`
+        sectionsOwnerKey && verifiedTenantId && activeGradeProgramClassId
+            ? `${sectionsOwnerKey}:${activeGradeProgramClassId}:${sectionsReload}`
             : null;
 
     useEffect(() => {
-        if (!sectionsLoadKey || !tenantId || !activeGradeProgramClassId) return;
+        if (
+            !sectionsLoadKey ||
+            !sectionsOwnerKey ||
+            !verifiedTenantId ||
+            !activeGradeProgramClassId
+        ) {
+            return;
+        }
 
         const controller = new AbortController();
         const version = ++sectionsVersionRef.current;
+        const capturedOwner = sectionsOwnerKey;
 
         listSections({
             classId: activeGradeProgramClassId,
-            expectedTenantId: tenantId,
+            expectedTenantId: verifiedTenantId,
             signal: controller.signal,
         })
             .then((res) => {
-                if (version !== sectionsVersionRef.current) return;
-                setProgramSections(res.sections);
-                setSectionsError(null);
-                setSettledSectionsKey(sectionsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeSectionsOwnerRef.current,
+                        capturedOwner,
+                        sectionsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setSectionsState({
+                    ownerKey: capturedOwner,
+                    items: res.sections,
+                    error: null,
+                    settledKey: sectionsLoadKey,
+                });
             })
             .catch((error: unknown) => {
-                if (version !== sectionsVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setProgramSections([]);
-                setSectionsError(toFetchError(error, 'Unable to load academic sections.'));
-                setSettledSectionsKey(sectionsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeSectionsOwnerRef.current,
+                        capturedOwner,
+                        sectionsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                setSectionsState({
+                    ownerKey: capturedOwner,
+                    items: [],
+                    error: toFetchError(error, 'Unable to load academic sections.'),
+                    settledKey: sectionsLoadKey,
+                });
             });
 
         return () => controller.abort();
-    }, [activeGradeProgramClassId, sectionsLoadKey, tenantId]);
+    }, [activeGradeProgramClassId, sectionsLoadKey, sectionsOwnerKey, verifiedTenantId]);
 
+    const isSectionsOwned = Boolean(
+        activeGradeProgramClassId &&
+            sectionsOwnerKey &&
+            sectionsState.ownerKey === sectionsOwnerKey
+    );
     const effectiveProgramSections = useMemo(
         () =>
-            shouldFetchSections && activeGradeProgramClassId
-                ? programSections.filter((s) => s.classId === activeGradeProgramClassId)
+            isSectionsOwned && activeGradeProgramClassId
+                ? sectionsState.items.filter((s) => s.classId === activeGradeProgramClassId)
                 : [],
-        [activeGradeProgramClassId, programSections, shouldFetchSections]
+        [activeGradeProgramClassId, isSectionsOwned, sectionsState.items]
     );
-    const isLoadingSections = Boolean(sectionsLoadKey && settledSectionsKey !== sectionsLoadKey);
+    const effectiveSectionsError = useMemo(
+        () => (isSectionsOwned ? sectionsState.error : null),
+        [isSectionsOwned, sectionsState.error]
+    );
+    const isLoadingSections = Boolean(
+        sectionsLoadKey && (!isSectionsOwned || sectionsState.settledKey !== sectionsLoadKey)
+    );
     const reloadProgramSections = useCallback(() => {
+        if (!activeSectionsOwnerRef.current) return;
         setSectionsReload((c) => c + 1);
     }, []);
 
     // Fetch Program-scoped Teacher Assignments when inspecting a Program
-    const canViewProgramAssignments =
-        permissions.canReadPrograms || permissions.canAssignProgramTeachers;
     const programAssignmentsLoadKey =
-        enabled && tenantId && actor && canViewProgramAssignments && activeDetailProgramId
-            ? `${tenantId}:${activeDetailProgramId}:${programAssignmentsReload}`
+        programAssignmentsOwnerKey && verifiedTenantId && actor && activeDetailProgramId
+            ? `${programAssignmentsOwnerKey}:${activeDetailProgramId}:${programAssignmentsReload}`
             : null;
 
     useEffect(() => {
-        if (!programAssignmentsLoadKey || !tenantId || !actor || !activeDetailProgramId) return;
+        if (
+            !programAssignmentsLoadKey ||
+            !programAssignmentsOwnerKey ||
+            !verifiedTenantId ||
+            !actor ||
+            !activeDetailProgramId
+        ) {
+            return;
+        }
 
         const controller = new AbortController();
         const version = ++programAssignmentsVersionRef.current;
+        const capturedOwner = programAssignmentsOwnerKey;
 
         listTeacherAssignments(
             {
                 scope: 'PROGRAM_COURSE',
                 programId: activeDetailProgramId,
             },
-            tenantId,
+            verifiedTenantId,
             actor,
             controller.signal
         )
             .then((res) => {
-                if (version !== programAssignmentsVersionRef.current) return;
-                setProgramAssignments(res.items);
-                setProgramAssignmentsError(null);
-                setSettledProgramAssignmentsKey(programAssignmentsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeProgramAssignmentsOwnerRef.current,
+                        capturedOwner,
+                        programAssignmentsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setProgramAssignmentsState({
+                    ownerKey: capturedOwner,
+                    items: res.items,
+                    error: null,
+                    settledKey: programAssignmentsLoadKey,
+                });
             })
             .catch((error: unknown) => {
-                if (version !== programAssignmentsVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setProgramAssignments([]);
-                setProgramAssignmentsError(
-                    toFetchError(error, 'Unable to load program teacher assignments.')
-                );
-                setSettledProgramAssignmentsKey(programAssignmentsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeProgramAssignmentsOwnerRef.current,
+                        capturedOwner,
+                        programAssignmentsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                setProgramAssignmentsState({
+                    ownerKey: capturedOwner,
+                    items: [],
+                    error: toFetchError(error, 'Unable to load program teacher assignments.'),
+                    settledKey: programAssignmentsLoadKey,
+                });
             });
 
         return () => controller.abort();
-    }, [activeDetailProgramId, actor, programAssignmentsLoadKey, tenantId]);
+    }, [
+        activeDetailProgramId,
+        actor,
+        programAssignmentsLoadKey,
+        programAssignmentsOwnerKey,
+        verifiedTenantId,
+    ]);
 
+    const isProgramAssignmentsOwned = Boolean(
+        activeDetailProgramId &&
+            programAssignmentsOwnerKey &&
+            programAssignmentsState.ownerKey === programAssignmentsOwnerKey
+    );
     const effectiveProgramAssignments = useMemo(
-        () =>
-            activeDetailProgramId && canViewProgramAssignments ? programAssignments : [],
-        [activeDetailProgramId, canViewProgramAssignments, programAssignments]
+        () => (isProgramAssignmentsOwned ? programAssignmentsState.items : []),
+        [isProgramAssignmentsOwned, programAssignmentsState.items]
+    );
+    const effectiveProgramAssignmentsError = useMemo(
+        () => (isProgramAssignmentsOwned ? programAssignmentsState.error : null),
+        [isProgramAssignmentsOwned, programAssignmentsState.error]
     );
     const isLoadingProgramAssignments = Boolean(
-        programAssignmentsLoadKey && settledProgramAssignmentsKey !== programAssignmentsLoadKey
+        programAssignmentsLoadKey &&
+            (!isProgramAssignmentsOwned ||
+                programAssignmentsState.settledKey !== programAssignmentsLoadKey)
     );
     const reloadProgramAssignments = useCallback(() => {
+        if (!activeProgramAssignmentsOwnerRef.current) return;
         setProgramAssignmentsReload((c) => c + 1);
     }, []);
 
@@ -632,21 +1619,19 @@ export function useProgramsAndCourses(options: {
         detailSubject?.kind === 'course' && detailSubject.record.allowStandalone
             ? detailSubject.record.id
             : null;
-    const canViewStandaloneAssignments =
-        permissions.canReadCourses || permissions.canAssignStandaloneTeachers;
     const standaloneAssignmentsLoadKey =
-        enabled &&
-        tenantId &&
+        standaloneAssignmentsOwnerKey &&
+        verifiedTenantId &&
         actor &&
-        canViewStandaloneAssignments &&
         activeDetailStandaloneCourseId
-            ? `${tenantId}:${activeDetailStandaloneCourseId}:${standaloneAssignmentsReload}`
+            ? `${standaloneAssignmentsOwnerKey}:${activeDetailStandaloneCourseId}:${standaloneAssignmentsReload}`
             : null;
 
     useEffect(() => {
         if (
             !standaloneAssignmentsLoadKey ||
-            !tenantId ||
+            !standaloneAssignmentsOwnerKey ||
+            !verifiedTenantId ||
             !actor ||
             !activeDetailStandaloneCourseId
         ) {
@@ -655,137 +1640,263 @@ export function useProgramsAndCourses(options: {
 
         const controller = new AbortController();
         const version = ++standaloneAssignmentsVersionRef.current;
+        const capturedOwner = standaloneAssignmentsOwnerKey;
 
         listTeacherAssignments(
             {
                 scope: 'STANDALONE_COURSE',
                 courseId: activeDetailStandaloneCourseId,
             },
-            tenantId,
+            verifiedTenantId,
             actor,
             controller.signal
         )
             .then((res) => {
-                if (version !== standaloneAssignmentsVersionRef.current) return;
-                setStandaloneAssignments(res.items);
-                setStandaloneAssignmentsError(null);
-                setSettledStandaloneAssignmentsKey(standaloneAssignmentsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeStandaloneAssignmentsOwnerRef.current,
+                        capturedOwner,
+                        standaloneAssignmentsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setStandaloneAssignmentsState({
+                    ownerKey: capturedOwner,
+                    items: res.items,
+                    error: null,
+                    settledKey: standaloneAssignmentsLoadKey,
+                });
             })
             .catch((error: unknown) => {
-                if (version !== standaloneAssignmentsVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
-                setStandaloneAssignments([]);
-                setStandaloneAssignmentsError(
-                    toFetchError(error, 'Unable to load standalone course teacher assignments.')
-                );
-                setSettledStandaloneAssignmentsKey(standaloneAssignmentsLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeStandaloneAssignmentsOwnerRef.current,
+                        capturedOwner,
+                        standaloneAssignmentsVersionRef.current,
+                        version,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                setStandaloneAssignmentsState({
+                    ownerKey: capturedOwner,
+                    items: [],
+                    error: toFetchError(
+                        error,
+                        'Unable to load standalone course teacher assignments.'
+                    ),
+                    settledKey: standaloneAssignmentsLoadKey,
+                });
             });
 
         return () => controller.abort();
-    }, [activeDetailStandaloneCourseId, actor, standaloneAssignmentsLoadKey, tenantId]);
+    }, [
+        activeDetailStandaloneCourseId,
+        actor,
+        standaloneAssignmentsLoadKey,
+        standaloneAssignmentsOwnerKey,
+        verifiedTenantId,
+    ]);
 
+    const isStandaloneAssignmentsOwned = Boolean(
+        activeDetailStandaloneCourseId &&
+            standaloneAssignmentsOwnerKey &&
+            standaloneAssignmentsState.ownerKey === standaloneAssignmentsOwnerKey
+    );
     const effectiveStandaloneAssignments = useMemo(
-        () =>
-            activeDetailStandaloneCourseId && canViewStandaloneAssignments
-                ? standaloneAssignments
-                : [],
-        [activeDetailStandaloneCourseId, canViewStandaloneAssignments, standaloneAssignments]
+        () => (isStandaloneAssignmentsOwned ? standaloneAssignmentsState.items : []),
+        [isStandaloneAssignmentsOwned, standaloneAssignmentsState.items]
+    );
+    const effectiveStandaloneAssignmentsError = useMemo(
+        () => (isStandaloneAssignmentsOwned ? standaloneAssignmentsState.error : null),
+        [isStandaloneAssignmentsOwned, standaloneAssignmentsState.error]
     );
     const isLoadingStandaloneAssignments = Boolean(
         standaloneAssignmentsLoadKey &&
-            settledStandaloneAssignmentsKey !== standaloneAssignmentsLoadKey
+            (!isStandaloneAssignmentsOwned ||
+                standaloneAssignmentsState.settledKey !== standaloneAssignmentsLoadKey)
     );
     const reloadStandaloneAssignments = useCallback(() => {
+        if (!activeStandaloneAssignmentsOwnerRef.current) return;
         setStandaloneAssignmentsReload((c) => c + 1);
     }, []);
 
     // Detail inspection
     const openProgramDetails = useCallback(
         (program: Program) => {
-            if (!enabled || !tenantId || !actor || !permissions.canReadPrograms) return;
+            if (!programsOwnerKey || !verifiedTenantId || !actor) return;
 
             detailAbortRef.current?.abort();
             const controller = new AbortController();
             detailAbortRef.current = controller;
+            detailKindRef.current = 'program';
             const seq = ++detailSeqRef.current;
+            const capturedOwner = programsOwnerKey;
 
-            setReturnToProgram(null);
-            setDetailSubject({ kind: 'program', record: program });
-            setIsDetailRefreshing(true);
-            setDetailNotice(null);
-            setCurriculumMutationNotice(null);
-            setCurriculumMutationError(null);
+            setDetailState({
+                ownerKey: capturedOwner,
+                subject: { kind: 'program', record: program },
+                returnToProgramOwnerKey: null,
+                returnToProgram: null,
+                isRefreshing: true,
+                notice: null,
+            });
+            if (activeCurriculumMutationOwnerRef.current === curriculumMutationOwnerKey) {
+                setCurriculumMutationState((prev) =>
+                    prev.ownerKey === curriculumMutationOwnerKey
+                        ? { ...prev, notice: null, error: null }
+                        : prev
+                );
+            }
 
-            getProgramById(program.id, tenantId, actor, controller.signal)
+            getProgramById(program.id, verifiedTenantId, actor, controller.signal)
                 .then((fresh) => {
-                    if (controller.signal.aborted || seq !== detailSeqRef.current) return;
-                    setDetailSubject({ kind: 'program', record: fresh });
-                    setDetailNotice(null);
-                })
-                .catch((error: unknown) => {
-                    if (controller.signal.aborted || seq !== detailSeqRef.current) return;
-                    if (error instanceof ApiError && error.isCancellation) return;
-                    setDetailNotice(
-                        isCatalogBackendUnavailableError(error)
-                            ? 'Showing directory summary record because detail endpoint (GET /api/academic/programs/:id) is pending backend implementation.'
-                            : formatCatalogOperationError(error, 'Unable to refresh program details.')
+                    if (
+                        !shouldCommitScopedOwnerResponse(
+                            activeProgramsOwnerRef.current,
+                            capturedOwner,
+                            detailSeqRef.current,
+                            seq,
+                            controller.signal.aborted
+                        )
+                    ) {
+                        return;
+                    }
+                    setDetailState((prev) =>
+                        prev.ownerKey === capturedOwner
+                            ? {
+                                  ...prev,
+                                  subject: { kind: 'program', record: fresh },
+                                  isRefreshing: false,
+                                  notice: null,
+                              }
+                            : prev
                     );
                 })
-                .finally(() => {
-                    if (seq === detailSeqRef.current) {
-                        setIsDetailRefreshing(false);
+                .catch((error: unknown) => {
+                    if (
+                        !shouldCommitScopedOwnerResponse(
+                            activeProgramsOwnerRef.current,
+                            capturedOwner,
+                            detailSeqRef.current,
+                            seq,
+                            controller.signal.aborted
+                        )
+                    ) {
+                        return;
                     }
+                    if (isAbortOrCancellation(error, controller.signal)) return;
+                    setDetailState((prev) =>
+                        prev.ownerKey === capturedOwner
+                            ? {
+                                  ...prev,
+                                  isRefreshing: false,
+                                  notice: isCatalogBackendUnavailableError(error)
+                                      ? 'Showing directory summary record because detail endpoint (GET /api/academic/programs/:id) is pending backend implementation.'
+                                      : formatCatalogOperationError(
+                                            error,
+                                            'Unable to refresh program details.'
+                                        ),
+                              }
+                            : prev
+                    );
                 });
         },
-        [actor, enabled, permissions.canReadPrograms, tenantId]
+        [actor, curriculumMutationOwnerKey, programsOwnerKey, verifiedTenantId]
     );
 
     const openCourseDetails = useCallback(
         (course: Course) => {
-            if (!enabled || !tenantId || !actor || !permissions.canReadCourses) return;
+            if (!coursesOwnerKey || !verifiedTenantId || !actor) return;
 
             detailAbortRef.current?.abort();
             const controller = new AbortController();
             detailAbortRef.current = controller;
+            detailKindRef.current = 'course';
             const seq = ++detailSeqRef.current;
+            const capturedOwner = coursesOwnerKey;
 
-            setReturnToProgram(null);
-            setDetailSubject({ kind: 'course', record: course });
-            setIsDetailRefreshing(true);
-            setDetailNotice(null);
+            setDetailState({
+                ownerKey: capturedOwner,
+                subject: { kind: 'course', record: course },
+                returnToProgramOwnerKey: null,
+                returnToProgram: null,
+                isRefreshing: true,
+                notice: null,
+            });
 
-            getCourseById(course.id, tenantId, actor, controller.signal)
+            getCourseById(course.id, verifiedTenantId, actor, controller.signal)
                 .then((fresh) => {
-                    if (controller.signal.aborted || seq !== detailSeqRef.current) return;
-                    setDetailSubject({ kind: 'course', record: fresh });
-                    setDetailNotice(null);
-                })
-                .catch((error: unknown) => {
-                    if (controller.signal.aborted || seq !== detailSeqRef.current) return;
-                    if (error instanceof ApiError && error.isCancellation) return;
-                    setDetailNotice(
-                        isCatalogBackendUnavailableError(error)
-                            ? 'Showing catalog summary record because detail endpoint (GET /api/academic/courses/:id) is pending backend implementation.'
-                            : formatCatalogOperationError(error, 'Unable to refresh course details.')
+                    if (
+                        !shouldCommitScopedOwnerResponse(
+                            activeCoursesOwnerRef.current,
+                            capturedOwner,
+                            detailSeqRef.current,
+                            seq,
+                            controller.signal.aborted
+                        )
+                    ) {
+                        return;
+                    }
+                    setDetailState((prev) =>
+                        prev.ownerKey === capturedOwner
+                            ? {
+                                  ...prev,
+                                  subject: { kind: 'course', record: fresh },
+                                  isRefreshing: false,
+                                  notice: null,
+                              }
+                            : prev
                     );
                 })
-                .finally(() => {
-                    if (seq === detailSeqRef.current) {
-                        setIsDetailRefreshing(false);
+                .catch((error: unknown) => {
+                    if (
+                        !shouldCommitScopedOwnerResponse(
+                            activeCoursesOwnerRef.current,
+                            capturedOwner,
+                            detailSeqRef.current,
+                            seq,
+                            controller.signal.aborted
+                        )
+                    ) {
+                        return;
                     }
+                    if (isAbortOrCancellation(error, controller.signal)) return;
+                    setDetailState((prev) =>
+                        prev.ownerKey === capturedOwner
+                            ? {
+                                  ...prev,
+                                  isRefreshing: false,
+                                  notice: isCatalogBackendUnavailableError(error)
+                                      ? 'Showing catalog summary record because detail endpoint (GET /api/academic/courses/:id) is pending backend implementation.'
+                                      : formatCatalogOperationError(
+                                            error,
+                                            'Unable to refresh course details.'
+                                        ),
+                              }
+                            : prev
+                    );
                 });
         },
-        [actor, enabled, permissions.canReadCourses, tenantId]
+        [actor, coursesOwnerKey, verifiedTenantId]
     );
 
     const openCourseFromProgram = useCallback(
         (programCourse: ProgramCourse, parentProgram: Program) => {
-            if (!enabled || !tenantId || !actor || !permissions.canReadCourses) return;
+            if (!coursesOwnerKey || !verifiedTenantId || !actor) return;
 
             detailAbortRef.current?.abort();
             const controller = new AbortController();
             detailAbortRef.current = controller;
+            detailKindRef.current = 'course';
             const seq = ++detailSeqRef.current;
+            const capturedOwner = coursesOwnerKey;
+            const capturedReturnProgramOwner = activeProgramsOwnerRef.current;
 
             const fallbackCourse: Course = {
                 id: programCourse.courseId,
@@ -796,57 +1907,89 @@ export function useProgramsAndCourses(options: {
                 status: programCourse.courseStatus ?? 'ACTIVE',
             };
 
-            setReturnToProgram(parentProgram);
-            setDetailSubject({ kind: 'course', record: fallbackCourse });
-            setIsDetailRefreshing(true);
-            setDetailNotice(null);
+            setDetailState({
+                ownerKey: capturedOwner,
+                subject: { kind: 'course', record: fallbackCourse },
+                returnToProgramOwnerKey: capturedReturnProgramOwner,
+                returnToProgram: capturedReturnProgramOwner ? parentProgram : null,
+                isRefreshing: true,
+                notice: null,
+            });
 
-            getCourseById(programCourse.courseId, tenantId, actor, controller.signal)
+            getCourseById(programCourse.courseId, verifiedTenantId, actor, controller.signal)
                 .then((fresh) => {
-                    if (controller.signal.aborted || seq !== detailSeqRef.current) return;
-                    setDetailSubject({ kind: 'course', record: fresh });
-                    setDetailNotice(null);
-                })
-                .catch((error: unknown) => {
-                    if (controller.signal.aborted || seq !== detailSeqRef.current) return;
-                    if (error instanceof ApiError && error.isCancellation) return;
-                    setDetailNotice(
-                        isCatalogBackendUnavailableError(error)
-                            ? 'Showing linked curriculum course summary because GET /api/academic/courses/:id is pending backend implementation.'
-                            : formatCatalogOperationError(error, 'Unable to load full course details.')
+                    if (
+                        !shouldCommitScopedOwnerResponse(
+                            activeCoursesOwnerRef.current,
+                            capturedOwner,
+                            detailSeqRef.current,
+                            seq,
+                            controller.signal.aborted
+                        )
+                    ) {
+                        return;
+                    }
+                    setDetailState((prev) =>
+                        prev.ownerKey === capturedOwner
+                            ? {
+                                  ...prev,
+                                  subject: { kind: 'course', record: fresh },
+                                  isRefreshing: false,
+                                  notice: null,
+                              }
+                            : prev
                     );
                 })
-                .finally(() => {
-                    if (seq === detailSeqRef.current) {
-                        setIsDetailRefreshing(false);
+                .catch((error: unknown) => {
+                    if (
+                        !shouldCommitScopedOwnerResponse(
+                            activeCoursesOwnerRef.current,
+                            capturedOwner,
+                            detailSeqRef.current,
+                            seq,
+                            controller.signal.aborted
+                        )
+                    ) {
+                        return;
                     }
+                    if (isAbortOrCancellation(error, controller.signal)) return;
+                    setDetailState((prev) =>
+                        prev.ownerKey === capturedOwner
+                            ? {
+                                  ...prev,
+                                  isRefreshing: false,
+                                  notice: isCatalogBackendUnavailableError(error)
+                                      ? 'Showing linked curriculum course summary because GET /api/academic/courses/:id is pending backend implementation.'
+                                      : formatCatalogOperationError(
+                                            error,
+                                            'Unable to load full course details.'
+                                        ),
+                              }
+                            : prev
+                    );
                 });
         },
-        [actor, enabled, permissions.canReadCourses, tenantId]
+        [actor, coursesOwnerKey, verifiedTenantId]
     );
 
     const handleReturnToParentProgram = useCallback(() => {
         if (!returnToProgram) return;
-        const target = returnToProgram;
-        setReturnToProgram(null);
-        openProgramDetails(target);
+        openProgramDetails(returnToProgram);
     }, [openProgramDetails, returnToProgram]);
 
     const closeDetails = useCallback(() => {
         detailAbortRef.current?.abort();
+        detailKindRef.current = null;
         detailSeqRef.current += 1;
-        setDetailSubject(null);
-        setReturnToProgram(null);
-        setIsDetailRefreshing(false);
-        setDetailNotice(null);
-        setProgramCourses([]);
-        setCurriculumError(null);
-        setCurriculumMutationNotice(null);
-        setCurriculumMutationError(null);
-        setProgramAssignments([]);
-        setProgramAssignmentsError(null);
-        setStandaloneAssignments([]);
-        setStandaloneAssignmentsError(null);
+        setDetailState(EMPTY_DETAIL_STATE);
+        setCurriculumState(EMPTY_CURRICULUM_STREAM_STATE);
+        setCurriculumMutationState((prev) =>
+            prev.ownerKey === activeCurriculumMutationOwnerRef.current
+                ? { ...prev, notice: null, error: null }
+                : prev
+        );
+        setProgramAssignmentsState(EMPTY_ASSIGNMENTS_STREAM_STATE);
+        setStandaloneAssignmentsState(EMPTY_ASSIGNMENTS_STREAM_STATE);
     }, []);
 
     useEffect(() => {
@@ -860,83 +2003,161 @@ export function useProgramsAndCourses(options: {
         async (
             hasPerm: boolean,
             permissionName: string,
-            task: () => Promise<string>
+            task: (scopedTenantId: string, capturedOwner: string) => Promise<string>
         ): Promise<CatalogSubmitOutcome> => {
-            if (!enabled || !tenantId || !actor) {
+            if (!catalogMutationOwnerKey || !verifiedTenantId || !actor) {
                 const msg = 'Verified school session is required.';
-                setMutationError({ message: msg, isBackendUnavailable: false, error: null });
+                if (activeCatalogMutationOwnerRef.current === catalogMutationOwnerKey) {
+                    setCatalogMutationState({
+                        ownerKey: catalogMutationOwnerKey,
+                        isMutating: false,
+                        notice: null,
+                        error: { message: msg, isBackendUnavailable: false, error: null },
+                    });
+                }
                 return { ok: false, errorMessage: msg, error: null };
             }
+            const capturedOwner = catalogMutationOwnerKey;
+            const capturedTenantId = verifiedTenantId;
             if (!hasPerm) {
                 const msg = `Access Denied: Requires ${permissionName} permission.`;
-                setMutationError({ message: msg, isBackendUnavailable: false, error: null });
+                setCatalogMutationState({
+                    ownerKey: capturedOwner,
+                    isMutating: false,
+                    notice: null,
+                    error: { message: msg, isBackendUnavailable: false, error: null },
+                });
                 return { ok: false, errorMessage: msg, error: null };
             }
-            if (isMutatingRef.current) {
+            if (inFlightCatalogMutationOwnerRef.current === capturedOwner) {
                 const msg = 'Another catalog operation is already in progress.';
                 return { ok: false, errorMessage: msg, error: null };
             }
 
-            isMutatingRef.current = true;
-            setIsMutating(true);
-            setMutationNotice(null);
-            setMutationError(null);
+            inFlightCatalogMutationOwnerRef.current = capturedOwner;
+            setCatalogMutationState({
+                ownerKey: capturedOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
 
             try {
-                const successMessage = await task();
-                setMutationNotice(successMessage);
+                const successMessage = await task(capturedTenantId, capturedOwner);
+                if (activeCatalogMutationOwnerRef.current !== capturedOwner) {
+                    const msg = 'Verified school session changed before operation completed.';
+                    return { ok: false, errorMessage: msg, error: null };
+                }
+                setCatalogMutationState({
+                    ownerKey: capturedOwner,
+                    isMutating: false,
+                    notice: successMessage,
+                    error: null,
+                });
                 return { ok: true };
             } catch (error: unknown) {
                 const mapped = toMutationError(error, 'Catalog operation failed.');
-                setMutationError(mapped);
+                if (activeCatalogMutationOwnerRef.current === capturedOwner) {
+                    setCatalogMutationState({
+                        ownerKey: capturedOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: mapped,
+                    });
+                }
                 return { ok: false, errorMessage: mapped.message, error };
             } finally {
-                isMutatingRef.current = false;
-                setIsMutating(false);
+                if (inFlightCatalogMutationOwnerRef.current === capturedOwner) {
+                    inFlightCatalogMutationOwnerRef.current = null;
+                }
+                if (activeCatalogMutationOwnerRef.current === capturedOwner) {
+                    setCatalogMutationState((prev) =>
+                        prev.ownerKey === capturedOwner ? { ...prev, isMutating: false } : prev
+                    );
+                }
             }
         },
-        [actor, enabled, tenantId]
+        [actor, catalogMutationOwnerKey, verifiedTenantId]
     );
 
     // Program Mutations
     const saveNewProgram = useCallback(
         (payload: CreateProgramRequest) =>
-            runCatalogMutation(permissions.canCreatePrograms, 'programs.create', async () => {
-                const res = await createProgram(payload, tenantId, actor);
-                reloadPrograms();
-                return res.message ?? `Program "${res.program.name}" created.`;
-            }),
-        [actor, permissions.canCreatePrograms, reloadPrograms, runCatalogMutation, tenantId]
+            runCatalogMutation(
+                permissions.canCreatePrograms,
+                'programs.create',
+                async (scopedTenantId, capturedOwner) => {
+                    const res = await createProgram(payload, scopedTenantId, actor);
+                    if (activeCatalogMutationOwnerRef.current !== capturedOwner) {
+                        return '';
+                    }
+                    reloadPrograms();
+                    return res.message ?? `Program "${res.program.name}" created.`;
+                }
+            ),
+        [actor, permissions.canCreatePrograms, reloadPrograms, runCatalogMutation]
     );
 
     const saveEditedProgram = useCallback(
         (programId: string, payload: UpdateProgramRequest) =>
-            runCatalogMutation(permissions.canUpdatePrograms, 'programs.update', async () => {
-                const res = await updateProgram(programId, payload, tenantId, actor);
-                setDetailSubject((prev) =>
-                    prev?.kind === 'program' && prev.record.id === res.program.id
-                        ? { kind: 'program', record: res.program }
-                        : prev
-                );
-                reloadPrograms();
-                return res.message ?? `Program "${res.program.name}" updated.`;
-            }),
-        [actor, permissions.canUpdatePrograms, reloadPrograms, runCatalogMutation, tenantId]
+            runCatalogMutation(
+                permissions.canUpdatePrograms,
+                'programs.update',
+                async (scopedTenantId, capturedOwner) => {
+                    const res = await updateProgram(programId, payload, scopedTenantId, actor);
+                    if (activeCatalogMutationOwnerRef.current !== capturedOwner) {
+                        return '';
+                    }
+                    const currentProgramsOwner = activeProgramsOwnerRef.current;
+                    if (currentProgramsOwner) {
+                        setDetailState((prev) =>
+                            prev.ownerKey === currentProgramsOwner &&
+                            prev.subject?.kind === 'program' &&
+                            prev.subject.record.id === res.program.id
+                                ? { ...prev, subject: { kind: 'program', record: res.program } }
+                                : prev
+                        );
+                    }
+                    reloadPrograms();
+                    return res.message ?? `Program "${res.program.name}" updated.`;
+                }
+            ),
+        [actor, permissions.canUpdatePrograms, reloadPrograms, runCatalogMutation]
     );
 
     const changeProgramStatus = useCallback(
         (program: Program, nextStatus: OfferingLifecycleStatus) =>
-            runCatalogMutation(permissions.canUpdatePrograms, 'programs.update', async () => {
-                const res = await updateProgramStatus(program.id, nextStatus, tenantId, actor);
-                setDetailSubject((prev) =>
-                    prev?.kind === 'program' && prev.record.id === res.program.id
-                        ? { kind: 'program', record: res.program }
-                        : prev
-                );
-                reloadPrograms();
-                return res.message ?? `Program "${res.program.name}" status changed to ${nextStatus}.`;
-            }),
-        [actor, permissions.canUpdatePrograms, reloadPrograms, runCatalogMutation, tenantId]
+            runCatalogMutation(
+                permissions.canUpdatePrograms,
+                'programs.update',
+                async (scopedTenantId, capturedOwner) => {
+                    const res = await updateProgramStatus(
+                        program.id,
+                        nextStatus,
+                        scopedTenantId,
+                        actor
+                    );
+                    if (activeCatalogMutationOwnerRef.current !== capturedOwner) {
+                        return '';
+                    }
+                    const currentProgramsOwner = activeProgramsOwnerRef.current;
+                    if (currentProgramsOwner) {
+                        setDetailState((prev) =>
+                            prev.ownerKey === currentProgramsOwner &&
+                            prev.subject?.kind === 'program' &&
+                            prev.subject.record.id === res.program.id
+                                ? { ...prev, subject: { kind: 'program', record: res.program } }
+                                : prev
+                        );
+                    }
+                    reloadPrograms();
+                    return (
+                        res.message ??
+                        `Program "${res.program.name}" status changed to ${nextStatus}.`
+                    );
+                }
+            ),
+        [actor, permissions.canUpdatePrograms, reloadPrograms, runCatalogMutation]
     );
 
     const removeProgram = useCallback(
@@ -946,69 +2167,131 @@ export function useProgramsAndCourses(options: {
                 canDeletePermission: permissions.canDeletePrograms,
             });
             if (!check.allowed) {
-                setMutationError({
-                    message: check.reason || 'Program cannot be deleted.',
-                    isBackendUnavailable: false,
-                    error: null,
-                });
+                if (catalogMutationOwnerKey && activeCatalogMutationOwnerRef.current === catalogMutationOwnerKey) {
+                    setCatalogMutationState({
+                        ownerKey: catalogMutationOwnerKey,
+                        isMutating: false,
+                        notice: null,
+                        error: {
+                            message: check.reason || 'Program cannot be deleted.',
+                            isBackendUnavailable: false,
+                            error: null,
+                        },
+                    });
+                }
                 return false;
             }
             const outcome = await runCatalogMutation(
                 permissions.canDeletePrograms,
                 'programs.delete',
-                async () => {
-                    const res = await deleteProgram(program.id, tenantId, actor);
-                    setDetailSubject((prev) =>
-                        prev?.kind === 'program' && prev.record.id === program.id ? null : prev
-                    );
+                async (scopedTenantId, capturedOwner) => {
+                    const res = await deleteProgram(program.id, scopedTenantId, actor);
+                    if (activeCatalogMutationOwnerRef.current !== capturedOwner) {
+                        return '';
+                    }
+                    const currentProgramsOwner = activeProgramsOwnerRef.current;
+                    if (currentProgramsOwner) {
+                        setDetailState((prev) =>
+                            prev.ownerKey === currentProgramsOwner &&
+                            prev.subject?.kind === 'program' &&
+                            prev.subject.record.id === program.id
+                                ? EMPTY_DETAIL_STATE
+                                : prev
+                        );
+                    }
                     reloadPrograms();
                     return res.message ?? `Program "${program.name}" deleted.`;
                 }
             );
             return outcome.ok;
         },
-        [actor, permissions.canDeletePrograms, reloadPrograms, runCatalogMutation, tenantId]
+        [
+            actor,
+            catalogMutationOwnerKey,
+            permissions.canDeletePrograms,
+            reloadPrograms,
+            runCatalogMutation,
+        ]
     );
 
     // Course Mutations
     const saveNewCourse = useCallback(
         (payload: CreateCourseRequest) =>
-            runCatalogMutation(permissions.canCreateCourses, 'courses.create', async () => {
-                const res = await createCourse(payload, tenantId, actor);
-                reloadCourses();
-                return res.message ?? `Course "${res.course.title}" created.`;
-            }),
-        [actor, permissions.canCreateCourses, reloadCourses, runCatalogMutation, tenantId]
+            runCatalogMutation(
+                permissions.canCreateCourses,
+                'courses.create',
+                async (scopedTenantId, capturedOwner) => {
+                    const res = await createCourse(payload, scopedTenantId, actor);
+                    if (activeCatalogMutationOwnerRef.current !== capturedOwner) {
+                        return '';
+                    }
+                    reloadCourses();
+                    return res.message ?? `Course "${res.course.title}" created.`;
+                }
+            ),
+        [actor, permissions.canCreateCourses, reloadCourses, runCatalogMutation]
     );
 
     const saveEditedCourse = useCallback(
         (courseId: string, payload: UpdateCourseRequest) =>
-            runCatalogMutation(permissions.canUpdateCourses, 'courses.update', async () => {
-                const res = await updateCourse(courseId, payload, tenantId, actor);
-                setDetailSubject((prev) =>
-                    prev?.kind === 'course' && prev.record.id === res.course.id
-                        ? { kind: 'course', record: res.course }
-                        : prev
-                );
-                reloadCourses();
-                return res.message ?? `Course "${res.course.title}" updated.`;
-            }),
-        [actor, permissions.canUpdateCourses, reloadCourses, runCatalogMutation, tenantId]
+            runCatalogMutation(
+                permissions.canUpdateCourses,
+                'courses.update',
+                async (scopedTenantId, capturedOwner) => {
+                    const res = await updateCourse(courseId, payload, scopedTenantId, actor);
+                    if (activeCatalogMutationOwnerRef.current !== capturedOwner) {
+                        return '';
+                    }
+                    const currentCoursesOwner = activeCoursesOwnerRef.current;
+                    if (currentCoursesOwner) {
+                        setDetailState((prev) =>
+                            prev.ownerKey === currentCoursesOwner &&
+                            prev.subject?.kind === 'course' &&
+                            prev.subject.record.id === res.course.id
+                                ? { ...prev, subject: { kind: 'course', record: res.course } }
+                                : prev
+                        );
+                    }
+                    reloadCourses();
+                    return res.message ?? `Course "${res.course.title}" updated.`;
+                }
+            ),
+        [actor, permissions.canUpdateCourses, reloadCourses, runCatalogMutation]
     );
 
     const changeCourseStatus = useCallback(
         (course: Course, nextStatus: OfferingLifecycleStatus) =>
-            runCatalogMutation(permissions.canUpdateCourses, 'courses.update', async () => {
-                const res = await updateCourseStatus(course.id, nextStatus, tenantId, actor);
-                setDetailSubject((prev) =>
-                    prev?.kind === 'course' && prev.record.id === res.course.id
-                        ? { kind: 'course', record: res.course }
-                        : prev
-                );
-                reloadCourses();
-                return res.message ?? `Course "${res.course.title}" status changed to ${nextStatus}.`;
-            }),
-        [actor, permissions.canUpdateCourses, reloadCourses, runCatalogMutation, tenantId]
+            runCatalogMutation(
+                permissions.canUpdateCourses,
+                'courses.update',
+                async (scopedTenantId, capturedOwner) => {
+                    const res = await updateCourseStatus(
+                        course.id,
+                        nextStatus,
+                        scopedTenantId,
+                        actor
+                    );
+                    if (activeCatalogMutationOwnerRef.current !== capturedOwner) {
+                        return '';
+                    }
+                    const currentCoursesOwner = activeCoursesOwnerRef.current;
+                    if (currentCoursesOwner) {
+                        setDetailState((prev) =>
+                            prev.ownerKey === currentCoursesOwner &&
+                            prev.subject?.kind === 'course' &&
+                            prev.subject.record.id === res.course.id
+                                ? { ...prev, subject: { kind: 'course', record: res.course } }
+                                : prev
+                        );
+                    }
+                    reloadCourses();
+                    return (
+                        res.message ??
+                        `Course "${res.course.title}" status changed to ${nextStatus}.`
+                    );
+                }
+            ),
+        [actor, permissions.canUpdateCourses, reloadCourses, runCatalogMutation]
     );
 
     const removeCourse = useCallback(
@@ -1018,121 +2301,189 @@ export function useProgramsAndCourses(options: {
                 canDeletePermission: permissions.canDeleteCourses,
             });
             if (!check.allowed) {
-                setMutationError({
-                    message: check.reason || 'Course cannot be deleted.',
-                    isBackendUnavailable: false,
-                    error: null,
-                });
+                if (catalogMutationOwnerKey && activeCatalogMutationOwnerRef.current === catalogMutationOwnerKey) {
+                    setCatalogMutationState({
+                        ownerKey: catalogMutationOwnerKey,
+                        isMutating: false,
+                        notice: null,
+                        error: {
+                            message: check.reason || 'Course cannot be deleted.',
+                            isBackendUnavailable: false,
+                            error: null,
+                        },
+                    });
+                }
                 return false;
             }
             const outcome = await runCatalogMutation(
                 permissions.canDeleteCourses,
                 'courses.delete',
-                async () => {
-                    const res = await deleteCourse(course.id, tenantId, actor);
-                    setDetailSubject((prev) =>
-                        prev?.kind === 'course' && prev.record.id === course.id ? null : prev
-                    );
+                async (scopedTenantId, capturedOwner) => {
+                    const res = await deleteCourse(course.id, scopedTenantId, actor);
+                    if (activeCatalogMutationOwnerRef.current !== capturedOwner) {
+                        return '';
+                    }
+                    const currentCoursesOwner = activeCoursesOwnerRef.current;
+                    if (currentCoursesOwner) {
+                        setDetailState((prev) =>
+                            prev.ownerKey === currentCoursesOwner &&
+                            prev.subject?.kind === 'course' &&
+                            prev.subject.record.id === course.id
+                                ? EMPTY_DETAIL_STATE
+                                : prev
+                        );
+                    }
                     reloadCourses();
                     return res.message ?? `Course "${course.title}" deleted.`;
                 }
             );
             return outcome.ok;
         },
-        [actor, permissions.canDeleteCourses, reloadCourses, runCatalogMutation, tenantId]
+        [
+            actor,
+            catalogMutationOwnerKey,
+            permissions.canDeleteCourses,
+            reloadCourses,
+            runCatalogMutation,
+        ]
     );
 
     // Program Curriculum Mutations
     const runCurriculumMutation = useCallback(
         async (
-            task: () => Promise<string>
+            task: (scopedTenantId: string, capturedOwner: string) => Promise<string>
         ): Promise<CatalogSubmitOutcome> => {
-            if (!enabled || !tenantId || !actor) {
+            if (!sessionOwnerKey || !verifiedTenantId || !actor) {
                 const msg = 'Verified school session is required.';
-                setCurriculumMutationError({
-                    message: msg,
-                    isBackendUnavailable: false,
-                    error: null,
-                });
                 return { ok: false, errorMessage: msg, error: null };
             }
-            if (!permissions.canAssignCourses) {
+            if (!curriculumMutationOwnerKey || !permissions.canAssignCourses) {
                 const msg = 'Access Denied: Requires programs.assign_courses permission.';
-                setCurriculumMutationError({
-                    message: msg,
-                    isBackendUnavailable: false,
-                    error: null,
-                });
                 return { ok: false, errorMessage: msg, error: null };
             }
-            if (isCurriculumMutatingRef.current) {
+            const capturedOwner = curriculumMutationOwnerKey;
+            const capturedTenantId = verifiedTenantId;
+            if (inFlightCurriculumMutationOwnerRef.current === capturedOwner) {
                 const msg = 'Another curriculum change is currently saving. Please wait.';
                 return { ok: false, errorMessage: msg, error: null };
             }
 
-            isCurriculumMutatingRef.current = true;
-            setIsCurriculumMutating(true);
-            setCurriculumMutationNotice(null);
-            setCurriculumMutationError(null);
+            inFlightCurriculumMutationOwnerRef.current = capturedOwner;
+            setCurriculumMutationState({
+                ownerKey: capturedOwner,
+                isMutating: true,
+                notice: null,
+                error: null,
+            });
 
             try {
-                const message = await task();
-                setCurriculumMutationNotice(message);
+                const message = await task(capturedTenantId, capturedOwner);
+                if (activeCurriculumMutationOwnerRef.current !== capturedOwner) {
+                    const msg = 'Verified school session changed before operation completed.';
+                    return { ok: false, errorMessage: msg, error: null };
+                }
+                setCurriculumMutationState({
+                    ownerKey: capturedOwner,
+                    isMutating: false,
+                    notice: message,
+                    error: null,
+                });
                 return { ok: true };
             } catch (error: unknown) {
                 const mapped = toMutationError(error, 'Unable to update program curriculum.');
-                setCurriculumMutationError(mapped);
+                if (activeCurriculumMutationOwnerRef.current === capturedOwner) {
+                    setCurriculumMutationState({
+                        ownerKey: capturedOwner,
+                        isMutating: false,
+                        notice: null,
+                        error: mapped,
+                    });
+                }
                 return { ok: false, errorMessage: mapped.message, error };
             } finally {
-                isCurriculumMutatingRef.current = false;
-                setIsCurriculumMutating(false);
+                if (inFlightCurriculumMutationOwnerRef.current === capturedOwner) {
+                    inFlightCurriculumMutationOwnerRef.current = null;
+                }
+                if (activeCurriculumMutationOwnerRef.current === capturedOwner) {
+                    setCurriculumMutationState((prev) =>
+                        prev.ownerKey === capturedOwner ? { ...prev, isMutating: false } : prev
+                    );
+                }
             }
         },
-        [actor, enabled, permissions.canAssignCourses, tenantId]
+        [
+            actor,
+            curriculumMutationOwnerKey,
+            permissions.canAssignCourses,
+            sessionOwnerKey,
+            verifiedTenantId,
+        ]
     );
 
     const addProgramCourse = useCallback(
         (programId: string, payload: AddProgramCourseRequest) =>
-            runCurriculumMutation(async () => {
-                const res = await addCourseToProgram(programId, payload, tenantId, actor);
-                setProgramCourses((prev) => sortProgramCourses([...prev, res.programCourse]));
+            runCurriculumMutation(async (scopedTenantId, capturedOwner) => {
+                const capturedCurrOwner = activeCurriculumOwnerRef.current;
+                const res = await addCourseToProgram(programId, payload, scopedTenantId, actor);
+                if (activeCurriculumMutationOwnerRef.current !== capturedOwner) {
+                    return '';
+                }
+                if (capturedCurrOwner && activeCurriculumOwnerRef.current === capturedCurrOwner) {
+                    setCurriculumState((prev) =>
+                        prev.ownerKey === capturedCurrOwner
+                            ? { ...prev, items: sortProgramCourses([...prev.items, res.programCourse]) }
+                            : prev
+                    );
+                }
                 reloadPrograms();
                 return (
                     res.message ??
                     `Added "${res.programCourse.courseTitle}" to program curriculum.`
                 );
             }),
-        [actor, reloadPrograms, runCurriculumMutation, tenantId]
+        [actor, reloadPrograms, runCurriculumMutation]
     );
 
     const editProgramCourse = useCallback(
         (programId: string, programCourseId: string, payload: UpdateProgramCourseRequest) =>
-            runCurriculumMutation(async () => {
+            runCurriculumMutation(async (scopedTenantId, capturedOwner) => {
+                const capturedCurrOwner = activeCurriculumOwnerRef.current;
                 const res = await updateProgramCourse(
                     programId,
                     programCourseId,
                     payload,
-                    tenantId,
+                    scopedTenantId,
                     actor
                 );
-                setProgramCourses((prev) =>
-                    sortProgramCourses(
-                        prev.map((item) =>
-                            item.id === res.programCourse.id ? res.programCourse : item
-                        )
-                    )
-                );
+                if (activeCurriculumMutationOwnerRef.current !== capturedOwner) {
+                    return '';
+                }
+                if (capturedCurrOwner && activeCurriculumOwnerRef.current === capturedCurrOwner) {
+                    setCurriculumState((prev) =>
+                        prev.ownerKey === capturedCurrOwner
+                            ? {
+                                  ...prev,
+                                  items: sortProgramCourses(
+                                      prev.items.map((item) =>
+                                          item.id === res.programCourse.id ? res.programCourse : item
+                                      )
+                                  ),
+                              }
+                            : prev
+                    );
+                }
                 return (
                     res.message ??
                     `Updated curriculum settings for "${res.programCourse.courseTitle}".`
                 );
             }),
-        [actor, runCurriculumMutation, tenantId]
+        [actor, runCurriculumMutation]
     );
 
     const reorderProgramCourse = useCallback(
         (programId: string, programCourseId: string, direction: 'up' | 'down') =>
-            runCurriculumMutation(async () => {
+            runCurriculumMutation(async (scopedTenantId, capturedOwner) => {
+                const capturedCurrOwner = activeCurriculumOwnerRef.current;
                 const nextOrderIds = buildReorderedProgramCourseIds(
                     effectiveProgramCourses,
                     programCourseId,
@@ -1141,37 +2492,77 @@ export function useProgramsAndCourses(options: {
                 if (!nextOrderIds) {
                     throw new Error('Course cannot be moved further in that direction.');
                 }
-                const res = await reorderProgramCourses(programId, nextOrderIds, tenantId, actor);
-                setProgramCourses(res.items);
+                const res = await reorderProgramCourses(
+                    programId,
+                    nextOrderIds,
+                    scopedTenantId,
+                    actor
+                );
+                if (activeCurriculumMutationOwnerRef.current !== capturedOwner) {
+                    return '';
+                }
+                if (capturedCurrOwner && activeCurriculumOwnerRef.current === capturedCurrOwner) {
+                    setCurriculumState((prev) =>
+                        prev.ownerKey === capturedCurrOwner ? { ...prev, items: res.items } : prev
+                    );
+                }
                 return res.message ?? 'Program curriculum order updated.';
             }),
-        [actor, effectiveProgramCourses, runCurriculumMutation, tenantId]
+        [actor, effectiveProgramCourses, runCurriculumMutation]
     );
 
     const detachProgramCourse = useCallback(
         async (programId: string, programCourse: ProgramCourse): Promise<boolean> => {
-            const outcome = await runCurriculumMutation(async () => {
-                const res = await removeCourseFromProgram(
-                    programId,
-                    programCourse.id,
-                    tenantId,
-                    actor
-                );
-                setProgramCourses((prev) =>
-                    prev.filter((item) => item.id !== programCourse.id)
-                );
-                setProgramAssignments((prev) =>
-                    prev.filter((item) => item.programCourseId !== programCourse.id)
-                );
-                reloadPrograms();
-                return (
-                    res.message ??
-                    `Removed "${programCourse.courseTitle}" from this program. The reusable course remains in the Course catalog.`
-                );
-            });
+            const outcome = await runCurriculumMutation(
+                async (scopedTenantId, capturedOwner) => {
+                    const capturedCurrOwner = activeCurriculumOwnerRef.current;
+                    const capturedProgAssignOwner = activeProgramAssignmentsOwnerRef.current;
+                    const res = await removeCourseFromProgram(
+                        programId,
+                        programCourse.id,
+                        scopedTenantId,
+                        actor
+                    );
+                    if (activeCurriculumMutationOwnerRef.current !== capturedOwner) {
+                        return '';
+                    }
+                    if (capturedCurrOwner && activeCurriculumOwnerRef.current === capturedCurrOwner) {
+                        setCurriculumState((prev) =>
+                            prev.ownerKey === capturedCurrOwner
+                                ? {
+                                      ...prev,
+                                      items: prev.items.filter(
+                                          (item) => item.id !== programCourse.id
+                                      ),
+                                  }
+                                : prev
+                        );
+                    }
+                    if (
+                        capturedProgAssignOwner &&
+                        activeProgramAssignmentsOwnerRef.current === capturedProgAssignOwner
+                    ) {
+                        setProgramAssignmentsState((prev) =>
+                            prev.ownerKey === capturedProgAssignOwner
+                                ? {
+                                      ...prev,
+                                      items: prev.items.filter(
+                                          (item) => item.programCourseId !== programCourse.id
+                                      ),
+                                  }
+                                : prev
+                        );
+                    }
+                    reloadPrograms();
+                    return (
+                        res.message ??
+                        `Removed "${programCourse.courseTitle}" from this program. The reusable course remains in the Course catalog.`
+                    );
+                }
+            );
             return outcome.ok;
         },
-        [actor, reloadPrograms, runCurriculumMutation, tenantId]
+        [actor, reloadPrograms, runCurriculumMutation]
     );
 
     // Teacher Assignment Mutations (Step 5.9.3)
@@ -1198,8 +2589,16 @@ export function useProgramsAndCourses(options: {
                 firstScope === 'PROGRAM_COURSE'
                     ? permissions.canAssignProgramTeachers
                     : permissions.canAssignStandaloneTeachers;
+            const targetMutOwnerKey =
+                firstScope === 'PROGRAM_COURSE'
+                    ? programAssignMutationOwnerKey
+                    : standaloneAssignMutationOwnerKey;
+            const activeTargetMutOwnerRef =
+                firstScope === 'PROGRAM_COURSE'
+                    ? activeProgramAssignMutationOwnerRef
+                    : activeStandaloneAssignMutationOwnerRef;
 
-            if (!enabled || !tenantId || !actor) {
+            if (!sessionOwnerKey || !verifiedTenantId || !actor) {
                 return {
                     createdCount: 0,
                     createdTeacherIds: [],
@@ -1208,7 +2607,7 @@ export function useProgramsAndCourses(options: {
                     isBackendUnavailable: false,
                 };
             }
-            if (!hasScopePermission) {
+            if (!hasScopePermission || !targetMutOwnerKey) {
                 return {
                     createdCount: 0,
                     createdTeacherIds: [],
@@ -1220,7 +2619,9 @@ export function useProgramsAndCourses(options: {
                     isBackendUnavailable: false,
                 };
             }
-            if (isAssignmentMutatingRef.current) {
+            const capturedOwner = targetMutOwnerKey;
+            const capturedTenantId = verifiedTenantId;
+            if (inFlightAssignmentMutationOwnerRef.current === capturedOwner) {
                 return {
                     createdCount: 0,
                     createdTeacherIds: [],
@@ -1230,8 +2631,11 @@ export function useProgramsAndCourses(options: {
                 };
             }
 
-            isAssignmentMutatingRef.current = true;
-            setIsAssignmentMutating(true);
+            const capturedProgAssignOwner = activeProgramAssignmentsOwnerRef.current;
+            const capturedStandaloneAssignOwner = activeStandaloneAssignmentsOwnerRef.current;
+
+            inFlightAssignmentMutationOwnerRef.current = capturedOwner;
+            setAssignmentMutationState({ ownerKey: capturedOwner, isMutating: true });
 
             const createdTeacherIds: string[] = [];
             const createdRecords: TeacherCourseAssignment[] = [];
@@ -1242,14 +2646,32 @@ export function useProgramsAndCourses(options: {
             }> = [];
             let sawConflict = false;
             let sawUnavailable = false;
+            let ownerChangedMidFlight = false;
 
             try {
                 for (const request of requests) {
+                    if (activeTargetMutOwnerRef.current !== capturedOwner) {
+                        ownerChangedMidFlight = true;
+                        break;
+                    }
                     try {
-                        const res = await createTeacherAssignment(request, tenantId, actor, context);
+                        const res = await createTeacherAssignment(
+                            request,
+                            capturedTenantId,
+                            actor,
+                            context
+                        );
+                        if (activeTargetMutOwnerRef.current !== capturedOwner) {
+                            ownerChangedMidFlight = true;
+                            break;
+                        }
                         createdTeacherIds.push(request.teacherId);
                         createdRecords.push(res.assignment);
                     } catch (error: unknown) {
+                        if (activeTargetMutOwnerRef.current !== capturedOwner) {
+                            ownerChangedMidFlight = true;
+                            break;
+                        }
                         const isConflict =
                             error instanceof ApiError && error.statusCode === 409;
                         const isUnavailable = isCatalogBackendUnavailableError(error);
@@ -1268,13 +2690,42 @@ export function useProgramsAndCourses(options: {
                     }
                 }
 
+                if (ownerChangedMidFlight || activeTargetMutOwnerRef.current !== capturedOwner) {
+                    return {
+                        createdCount: 0,
+                        createdTeacherIds: [],
+                        failedTeacherErrors: [],
+                        errorMessage: 'Verified school session changed before assignment finished.',
+                        isBackendUnavailable: false,
+                    };
+                }
+
                 if (createdRecords.length > 0) {
                     if (firstScope === 'PROGRAM_COURSE') {
-                        setProgramAssignments((prev) => [...prev, ...createdRecords]);
+                        if (
+                            capturedProgAssignOwner &&
+                            activeProgramAssignmentsOwnerRef.current === capturedProgAssignOwner
+                        ) {
+                            setProgramAssignmentsState((prev) =>
+                                prev.ownerKey === capturedProgAssignOwner
+                                    ? { ...prev, items: [...prev.items, ...createdRecords] }
+                                    : prev
+                            );
+                        }
                         reloadProgramCurriculum();
                         reloadPrograms();
                     } else {
-                        setStandaloneAssignments((prev) => [...prev, ...createdRecords]);
+                        if (
+                            capturedStandaloneAssignOwner &&
+                            activeStandaloneAssignmentsOwnerRef.current ===
+                                capturedStandaloneAssignOwner
+                        ) {
+                            setStandaloneAssignmentsState((prev) =>
+                                prev.ownerKey === capturedStandaloneAssignOwner
+                                    ? { ...prev, items: [...prev.items, ...createdRecords] }
+                                    : prev
+                            );
+                        }
                         reloadCourses();
                     }
                 }
@@ -1298,21 +2749,29 @@ export function useProgramsAndCourses(options: {
                     isBackendUnavailable: sawUnavailable,
                 };
             } finally {
-                isAssignmentMutatingRef.current = false;
-                setIsAssignmentMutating(false);
+                if (inFlightAssignmentMutationOwnerRef.current === capturedOwner) {
+                    inFlightAssignmentMutationOwnerRef.current = null;
+                }
+                if (activeTargetMutOwnerRef.current === capturedOwner) {
+                    setAssignmentMutationState((prev) =>
+                        prev.ownerKey === capturedOwner ? { ...prev, isMutating: false } : prev
+                    );
+                }
             }
         },
         [
             actor,
-            enabled,
             permissions.canAssignProgramTeachers,
             permissions.canAssignStandaloneTeachers,
+            programAssignMutationOwnerKey,
             reloadCourses,
             reloadProgramAssignments,
             reloadProgramCurriculum,
             reloadPrograms,
             reloadStandaloneAssignments,
-            tenantId,
+            sessionOwnerKey,
+            standaloneAssignMutationOwnerKey,
+            verifiedTenantId,
         ]
     );
 
@@ -1322,20 +2781,40 @@ export function useProgramsAndCourses(options: {
                 assignment.scope === 'PROGRAM_COURSE'
                     ? permissions.canAssignProgramTeachers
                     : permissions.canAssignStandaloneTeachers;
+            const targetMutOwnerKey =
+                assignment.scope === 'PROGRAM_COURSE'
+                    ? programAssignMutationOwnerKey
+                    : standaloneAssignMutationOwnerKey;
+            const activeTargetMutOwnerRef =
+                assignment.scope === 'PROGRAM_COURSE'
+                    ? activeProgramAssignMutationOwnerRef
+                    : activeStandaloneAssignMutationOwnerRef;
 
-            if (!enabled || !tenantId || !actor || !hasScopePermission) {
+            if (!sessionOwnerKey || !verifiedTenantId || !actor || !hasScopePermission || !targetMutOwnerKey) {
                 const msg =
                     assignment.scope === 'PROGRAM_COURSE'
                         ? 'Access Denied: Requires programs.assign_teachers permission.'
                         : 'Access Denied: Requires courses.assign_teachers permission.';
-                setCurriculumMutationError({
-                    message: msg,
-                    isBackendUnavailable: false,
-                    error: null,
-                });
+                if (
+                    curriculumMutationOwnerKey &&
+                    activeCurriculumMutationOwnerRef.current === curriculumMutationOwnerKey
+                ) {
+                    setCurriculumMutationState((prev) => ({
+                        ownerKey: curriculumMutationOwnerKey,
+                        isMutating: prev.isMutating,
+                        notice: null,
+                        error: {
+                            message: msg,
+                            isBackendUnavailable: false,
+                            error: null,
+                        },
+                    }));
+                }
                 return { ok: false, errorMessage: msg, error: null };
             }
-            if (isAssignmentMutatingRef.current) {
+            const capturedOwner = targetMutOwnerKey;
+            const capturedTenantId = verifiedTenantId;
+            if (inFlightAssignmentMutationOwnerRef.current === capturedOwner) {
                 return {
                     ok: false,
                     errorMessage: 'Another teacher assignment update is in progress. Please wait.',
@@ -1343,85 +2822,186 @@ export function useProgramsAndCourses(options: {
                 };
             }
 
-            isAssignmentMutatingRef.current = true;
-            setIsAssignmentMutating(true);
-            setCurriculumMutationError(null);
-            setCurriculumMutationNotice(null);
+            const capturedProgAssignOwner = activeProgramAssignmentsOwnerRef.current;
+            const capturedStandaloneAssignOwner = activeStandaloneAssignmentsOwnerRef.current;
+            const capturedCurrMutOwner = activeCurriculumMutationOwnerRef.current;
+            const capturedCatalogMutOwner = activeCatalogMutationOwnerRef.current;
+
+            inFlightAssignmentMutationOwnerRef.current = capturedOwner;
+            setAssignmentMutationState({ ownerKey: capturedOwner, isMutating: true });
+            if (capturedCurrMutOwner) {
+                setCurriculumMutationState((prev) =>
+                    prev.ownerKey === capturedCurrMutOwner
+                        ? { ...prev, notice: null, error: null }
+                        : prev
+                );
+            }
 
             try {
                 const res = await deleteTeacherAssignment(
                     assignment.id,
                     assignment.scope,
-                    tenantId,
+                    capturedTenantId,
                     actor
                 );
+                if (activeTargetMutOwnerRef.current !== capturedOwner) {
+                    const msg = 'Verified school session changed before operation completed.';
+                    return { ok: false, errorMessage: msg, error: null };
+                }
                 if (assignment.scope === 'PROGRAM_COURSE') {
-                    setProgramAssignments((prev) =>
-                        prev.filter((item) => item.id !== assignment.id)
-                    );
+                    if (
+                        capturedProgAssignOwner &&
+                        activeProgramAssignmentsOwnerRef.current === capturedProgAssignOwner
+                    ) {
+                        setProgramAssignmentsState((prev) =>
+                            prev.ownerKey === capturedProgAssignOwner
+                                ? {
+                                      ...prev,
+                                      items: prev.items.filter(
+                                          (item) => item.id !== assignment.id
+                                      ),
+                                  }
+                                : prev
+                        );
+                    }
                     reloadProgramAssignments();
                     reloadProgramCurriculum();
-                    setCurriculumMutationNotice(
-                        res.message ??
-                            `Removed ${assignment.teacherName} from "${assignment.courseTitle}".`
-                    );
+                    if (
+                        capturedCurrMutOwner &&
+                        activeCurriculumMutationOwnerRef.current === capturedCurrMutOwner
+                    ) {
+                        setCurriculumMutationState((prev) => ({
+                            ownerKey: capturedCurrMutOwner,
+                            isMutating: prev.isMutating,
+                            notice:
+                                res.message ??
+                                `Removed ${assignment.teacherName} from "${assignment.courseTitle}".`,
+                            error: null,
+                        }));
+                    }
                 } else {
-                    setStandaloneAssignments((prev) =>
-                        prev.filter((item) => item.id !== assignment.id)
-                    );
+                    if (
+                        capturedStandaloneAssignOwner &&
+                        activeStandaloneAssignmentsOwnerRef.current ===
+                            capturedStandaloneAssignOwner
+                    ) {
+                        setStandaloneAssignmentsState((prev) =>
+                            prev.ownerKey === capturedStandaloneAssignOwner
+                                ? {
+                                      ...prev,
+                                      items: prev.items.filter(
+                                          (item) => item.id !== assignment.id
+                                      ),
+                                  }
+                                : prev
+                        );
+                    }
                     reloadStandaloneAssignments();
                     reloadCourses();
-                    setMutationNotice(
-                        res.message ??
-                            `Removed ${assignment.teacherName} from standalone course "${assignment.courseTitle}".`
-                    );
+                    if (
+                        capturedCatalogMutOwner &&
+                        activeCatalogMutationOwnerRef.current === capturedCatalogMutOwner
+                    ) {
+                        setCatalogMutationState((prev) => ({
+                            ownerKey: capturedCatalogMutOwner,
+                            isMutating: prev.isMutating,
+                            notice:
+                                res.message ??
+                                `Removed ${assignment.teacherName} from standalone course "${assignment.courseTitle}".`,
+                            error: null,
+                        }));
+                    }
                 }
                 return { ok: true };
             } catch (error: unknown) {
                 const mapped = toMutationError(error, 'Unable to remove teacher assignment.');
-                setCurriculumMutationError(mapped);
-                if (assignment.scope === 'STANDALONE_COURSE') {
-                    setMutationError(mapped);
+                if (activeTargetMutOwnerRef.current === capturedOwner) {
+                    if (
+                        capturedCurrMutOwner &&
+                        activeCurriculumMutationOwnerRef.current === capturedCurrMutOwner
+                    ) {
+                        setCurriculumMutationState((prev) => ({
+                            ownerKey: capturedCurrMutOwner,
+                            isMutating: prev.isMutating,
+                            notice: null,
+                            error: mapped,
+                        }));
+                    }
+                    if (
+                        assignment.scope === 'STANDALONE_COURSE' &&
+                        capturedCatalogMutOwner &&
+                        activeCatalogMutationOwnerRef.current === capturedCatalogMutOwner
+                    ) {
+                        setCatalogMutationState((prev) => ({
+                            ownerKey: capturedCatalogMutOwner,
+                            isMutating: prev.isMutating,
+                            notice: null,
+                            error: mapped,
+                        }));
+                    }
                 }
                 return { ok: false, errorMessage: mapped.message, error };
             } finally {
-                isAssignmentMutatingRef.current = false;
-                setIsAssignmentMutating(false);
+                if (inFlightAssignmentMutationOwnerRef.current === capturedOwner) {
+                    inFlightAssignmentMutationOwnerRef.current = null;
+                }
+                if (activeTargetMutOwnerRef.current === capturedOwner) {
+                    setAssignmentMutationState((prev) =>
+                        prev.ownerKey === capturedOwner ? { ...prev, isMutating: false } : prev
+                    );
+                }
             }
         },
         [
             actor,
-            enabled,
+            curriculumMutationOwnerKey,
             permissions.canAssignProgramTeachers,
             permissions.canAssignStandaloneTeachers,
+            programAssignMutationOwnerKey,
             reloadCourses,
             reloadProgramAssignments,
             reloadProgramCurriculum,
             reloadStandaloneAssignments,
-            tenantId,
+            sessionOwnerKey,
+            standaloneAssignMutationOwnerKey,
+            verifiedTenantId,
         ]
+    );
+
+    const isCatalogMutationOwned = Boolean(
+        catalogMutationOwnerKey && catalogMutationState.ownerKey === catalogMutationOwnerKey
+    );
+    const isCurriculumMutationOwned = Boolean(
+        curriculumMutationOwnerKey &&
+            curriculumMutationState.ownerKey === curriculumMutationOwnerKey
+    );
+    const isAssignmentMutationOwned = Boolean(
+        (programAssignMutationOwnerKey &&
+            assignmentMutationState.ownerKey === programAssignMutationOwnerKey) ||
+            (standaloneAssignMutationOwnerKey &&
+                assignmentMutationState.ownerKey === standaloneAssignMutationOwnerKey)
     );
 
     return {
         programsQuery,
         setProgramsQuery,
         programs: effectivePrograms,
-        programsPagination,
+        programsPagination: effectiveProgramsPagination,
         isLoadingPrograms,
-        programsError,
+        programsError: effectiveProgramsError,
         reloadPrograms,
 
         coursesQuery,
         setCoursesQuery,
         courses: effectiveCourses,
-        coursesPagination,
+        coursesPagination: effectiveCoursesPagination,
         isLoadingCourses,
-        coursesError,
+        coursesError: effectiveCoursesError,
         reloadCourses,
 
         classes: effectiveClasses,
         isLoadingClasses,
-        classesError,
+        classesError: effectiveClassesError,
         classesLoadedSuccessfully,
         reloadClasses,
 
@@ -1437,10 +3017,16 @@ export function useProgramsAndCourses(options: {
 
         programCourses: effectiveProgramCourses,
         isLoadingCurriculum,
-        curriculumError,
-        isCurriculumMutating,
-        curriculumMutationNotice,
-        curriculumMutationError,
+        curriculumError: effectiveCurriculumError,
+        isCurriculumMutating: isCurriculumMutationOwned
+            ? curriculumMutationState.isMutating
+            : false,
+        curriculumMutationNotice: isCurriculumMutationOwned
+            ? curriculumMutationState.notice
+            : null,
+        curriculumMutationError: isCurriculumMutationOwned
+            ? curriculumMutationState.error
+            : null,
         reloadProgramCurriculum,
         addProgramCourse,
         editProgramCourse,
@@ -1449,31 +3035,33 @@ export function useProgramsAndCourses(options: {
 
         academicYears: effectiveAcademicYears,
         isLoadingYears,
-        yearsError,
+        yearsError: effectiveYearsError,
         reloadAcademicYears,
 
         programSections: effectiveProgramSections,
         isLoadingSections,
-        sectionsError,
+        sectionsError: effectiveSectionsError,
         reloadProgramSections,
 
         programAssignments: effectiveProgramAssignments,
         isLoadingProgramAssignments,
-        programAssignmentsError,
+        programAssignmentsError: effectiveProgramAssignmentsError,
         reloadProgramAssignments,
 
         standaloneAssignments: effectiveStandaloneAssignments,
         isLoadingStandaloneAssignments,
-        standaloneAssignmentsError,
+        standaloneAssignmentsError: effectiveStandaloneAssignmentsError,
         reloadStandaloneAssignments,
 
-        isAssignmentMutating,
+        isAssignmentMutating: isAssignmentMutationOwned
+            ? assignmentMutationState.isMutating
+            : false,
         assignTeachersBatch,
         removeTeacherAssignment,
 
-        isMutating,
-        mutationNotice,
-        mutationError,
+        isMutating: isCatalogMutationOwned ? catalogMutationState.isMutating : false,
+        mutationNotice: isCatalogMutationOwned ? catalogMutationState.notice : null,
+        mutationError: isCatalogMutationOwned ? catalogMutationState.error : null,
         saveNewProgram,
         saveEditedProgram,
         changeProgramStatus,

@@ -1,61 +1,68 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback } from 'react';
+import { PLATFORM_PERMISSIONS } from '../../../constants/permissions';
+import {
+    useScopedPlatformQuery,
+    type PlatformOwnerScopeOptions,
+} from '../../platform-admin/utils/platform-owner-scope';
 import {
     isTenantBackendUnavailableError,
     listTenants,
 } from '../../tenants/services/tenant-management-service';
 import type { ManagedTenant } from '../../tenants/types/tenant-management.types';
 
-export function useAvailableTenants(enabled: boolean) {
-    const [tenants, setTenants] = useState<ManagedTenant[]>([]);
-    const [isLoadingTenants, setIsLoadingTenants] = useState(enabled);
-    const [tenantsError, setTenantsError] = useState<string | null>(null);
-    const [isTenantsBackendUnavailable, setIsTenantsBackendUnavailable] = useState(false);
-    const [reloadTrigger, setReloadTrigger] = useState(0);
+interface AvailableTenantsError {
+    message: string;
+    isBackendUnavailable: boolean;
+}
 
-    const requestVersionRef = useRef(0);
+const EMPTY_TENANTS: ManagedTenant[] = [];
 
-    useEffect(() => {
-        if (!enabled) return;
+const AVAILABLE_TENANTS_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'available-tenants',
+    requiredPermissions: [
+        PLATFORM_PERMISSIONS.TENANTS_MANAGE,
+        PLATFORM_PERMISSIONS.DOMAINS_MANAGE,
+    ],
+    requirement: 'any',
+    scopePermissions: [
+        PLATFORM_PERMISSIONS.TENANTS_MANAGE,
+        PLATFORM_PERMISSIONS.DOMAINS_MANAGE,
+        PLATFORM_PERMISSIONS.SUPPORT_MANAGE,
+    ],
+};
 
-        const currentVersion = ++requestVersionRef.current;
-
-        listTenants({ page: 1, limit: 100 })
-            .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setTenants(response.items);
-                setTenantsError(null);
-                setIsTenantsBackendUnavailable(false);
-            })
-            .catch((error: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setTenants([]);
-                setIsTenantsBackendUnavailable(isTenantBackendUnavailableError(error));
-                setTenantsError(
-                    error instanceof Error && error.message
-                        ? error.message
-                        : 'Unable to load available schools.'
-                );
-            })
-            .finally(() => {
-                if (currentVersion === requestVersionRef.current) {
-                    setIsLoadingTenants(false);
-                }
-            });
-    }, [enabled, reloadTrigger]);
-
-    const reloadTenants = useCallback(() => {
-        setIsLoadingTenants(true);
-        setTenantsError(null);
-        setIsTenantsBackendUnavailable(false);
-        setReloadTrigger((prev) => prev + 1);
-    }, []);
-
+function mapAvailableTenantsError(error: unknown): AvailableTenantsError {
     return {
-        tenants,
-        isLoadingTenants,
-        tenantsError,
-        isTenantsBackendUnavailable,
-        reloadTenants,
+        isBackendUnavailable: isTenantBackendUnavailableError(error),
+        message:
+            error instanceof Error && error.message
+                ? error.message
+                : 'Unable to load available schools.',
     };
 }
 
+export function useAvailableTenants(enabled: boolean) {
+    const fetcher = useCallback(
+        (signal: AbortSignal) => listTenants({ page: 1, limit: 100 }, signal).then((r) => r.items),
+        []
+    );
+
+    const { data, error, isLoading, reload } = useScopedPlatformQuery<
+        ManagedTenant[],
+        AvailableTenantsError
+    >({
+        scope: AVAILABLE_TENANTS_OWNER_SCOPE,
+        enabled,
+        initialData: EMPTY_TENANTS,
+        fetcher,
+        mapError: mapAvailableTenantsError,
+    });
+
+    return {
+        tenants: data,
+        isLoadingTenants: isLoading,
+        tenantsError: error ? error.message : null,
+        isTenantsBackendUnavailable: error ? error.isBackendUnavailable : false,
+        reloadTenants: reload,
+    };
+}

@@ -3,6 +3,7 @@ import {
     PLATFORM_PERMISSIONS,
     SCHOOL_ADMIN_ROUTE_PERMISSIONS,
     SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS,
+    SCHOOL_TEACHER_ROUTE_PERMISSIONS,
     type PermissionKey,
     type PlatformPermissionKey,
 } from './permissions';
@@ -22,12 +23,12 @@ export interface NavItem {
 
 export interface SchoolAdminNavigationGroupDefinition {
     id:
-        | 'OVERVIEW'
-        | 'SCHOOL_SETUP'
-        | 'PEOPLE_ACCESS'
-        | 'ACADEMICS_ENROLLMENT'
-        | 'COMMUNICATION_INSIGHTS'
-        | 'SUPPORT_GOVERNANCE';
+    | 'OVERVIEW'
+    | 'SCHOOL_SETUP'
+    | 'PEOPLE_ACCESS'
+    | 'ACADEMICS_ENROLLMENT'
+    | 'COMMUNICATION_INSIGHTS'
+    | 'SUPPORT_GOVERNANCE';
     label: string;
     plannedAreas: readonly string[];
 }
@@ -97,6 +98,69 @@ export const SCHOOL_ACCOUNTANT_NAVIGATION_GROUPS: Readonly<
         id: 'REPORTS',
         label: 'Financial Insights',
         plannedAreas: ['Financial Reports'],
+    },
+};
+
+export interface SchoolTeacherNavigationGroupDefinition {
+    id: 'OVERVIEW' | 'TEACHING' | 'EVALUATION_COMMUNICATION';
+    label: string;
+    plannedAreas: readonly string[];
+}
+
+export const SCHOOL_TEACHER_NAVIGATION_GROUPS: Readonly<
+    Record<SchoolTeacherNavigationGroupDefinition['id'], SchoolTeacherNavigationGroupDefinition>
+> = {
+    OVERVIEW: {
+        id: 'OVERVIEW',
+        label: 'Overview',
+        plannedAreas: ['Dashboard'],
+    },
+    TEACHING: {
+        id: 'TEACHING',
+        label: 'Classroom & Instruction',
+        plannedAreas: ['My Classes', 'Assignments', 'Attendance'],
+    },
+    EVALUATION_COMMUNICATION: {
+        id: 'EVALUATION_COMMUNICATION',
+        label: 'Evaluation & Notices',
+        plannedAreas: ['Assessments', 'Announcements'],
+    },
+};
+
+export interface SchoolStudentNavigationGroupDefinition {
+    id: 'OVERVIEW' | 'ACADEMICS' | 'LEARNING' | 'FINANCE';
+    label: string;
+    plannedAreas: readonly string[];
+}
+
+export const SCHOOL_STUDENT_NAVIGATION_GROUPS: Readonly<
+    Record<SchoolStudentNavigationGroupDefinition['id'], SchoolStudentNavigationGroupDefinition>
+> = {
+    OVERVIEW: {
+        id: 'OVERVIEW',
+        label: 'Overview',
+        plannedAreas: ['Student Dashboard'],
+    },
+    ACADEMICS: {
+        id: 'ACADEMICS',
+        label: 'Profile & Enrollment',
+        plannedAreas: ['My Profile', 'My Programs & Enrollments'],
+    },
+    LEARNING: {
+        id: 'LEARNING',
+        label: 'Learning & Assessment',
+        plannedAreas: [
+            'My Courses',
+            'Course Announcements',
+            'Assignments',
+            'Assessments & Results',
+            'Attendance History',
+        ],
+    },
+    FINANCE: {
+        id: 'FINANCE',
+        label: 'Finance',
+        plannedAreas: ['Financial Overview'],
     },
 };
 
@@ -234,8 +298,121 @@ export const SCHOOL_NAVIGATION_ITEMS: NavItem[] = [
         requireAll: true,
         section: SCHOOL_ADMIN_NAVIGATION_GROUPS.COMMUNICATION_INSIGHTS.label,
     },
-    { label: 'Teacher Dashboard', path: '/teacher', end: true, roles: ['TEACHER'] },
-    { label: 'Student Dashboard', path: '/student', end: true, roles: ['STUDENT'] },
+    {
+        label: 'Dashboard',
+        path: '/teacher',
+        end: true,
+        roles: ['TEACHER'],
+        section: SCHOOL_TEACHER_NAVIGATION_GROUPS.OVERVIEW.label,
+    },
+    {
+        label: 'My Classes',
+        path: '/teacher/classes',
+        end: true,
+        roles: ['TEACHER'],
+        permissions: [...SCHOOL_TEACHER_ROUTE_PERMISSIONS.CLASSES],
+        requireAll: true,
+        section: SCHOOL_TEACHER_NAVIGATION_GROUPS.TEACHING.label,
+    },
+    {
+        label: 'Assignments',
+        path: '/teacher/assignments',
+        end: true,
+        roles: ['TEACHER'],
+        permissions: [...SCHOOL_TEACHER_ROUTE_PERMISSIONS.ASSIGNMENTS],
+        requireAll: true,
+        section: SCHOOL_TEACHER_NAVIGATION_GROUPS.TEACHING.label,
+    },
+    {
+        label: 'Attendance',
+        path: '/teacher/attendance',
+        end: true,
+        roles: ['TEACHER'],
+        permissions: [...SCHOOL_TEACHER_ROUTE_PERMISSIONS.ATTENDANCE],
+        requireAll: true,
+        section: SCHOOL_TEACHER_NAVIGATION_GROUPS.TEACHING.label,
+    },
+    {
+        label: 'Assessments',
+        path: '/teacher/assessments',
+        end: true,
+        roles: ['TEACHER'],
+        permissions: [...SCHOOL_TEACHER_ROUTE_PERMISSIONS.ASSESSMENTS],
+        requireAll: true,
+        section: SCHOOL_TEACHER_NAVIGATION_GROUPS.EVALUATION_COMMUNICATION.label,
+    },
+    {
+        label: 'Announcements',
+        path: '/teacher/announcements',
+        end: true,
+        roles: ['TEACHER'],
+        permissions: [...SCHOOL_TEACHER_ROUTE_PERMISSIONS.ANNOUNCEMENTS],
+        requireAll: true,
+        section: SCHOOL_TEACHER_NAVIGATION_GROUPS.EVALUATION_COMMUNICATION.label,
+    },
+    {
+        label: 'Student Dashboard',
+        path: '/student',
+        end: true,
+        roles: ['STUDENT'],
+        section: SCHOOL_STUDENT_NAVIGATION_GROUPS.OVERVIEW.label,
+    },
+    {
+        label: 'My Profile',
+        path: '/student/profile',
+        end: true,
+        roles: ['STUDENT'],
+        section: SCHOOL_STUDENT_NAVIGATION_GROUPS.ACADEMICS.label,
+    },
+    {
+        label: 'My Programs & Enrollments',
+        path: '/student/enrollments',
+        end: true,
+        roles: ['STUDENT'],
+        section: SCHOOL_STUDENT_NAVIGATION_GROUPS.ACADEMICS.label,
+    },
+    {
+        label: 'My Courses',
+        path: '/student/courses',
+        end: true,
+        roles: ['STUDENT'],
+        section: SCHOOL_STUDENT_NAVIGATION_GROUPS.LEARNING.label,
+    },
+    {
+        label: 'Course Announcements',
+        path: '/student/announcements',
+        end: true,
+        roles: ['STUDENT'],
+        section: SCHOOL_STUDENT_NAVIGATION_GROUPS.LEARNING.label,
+    },
+    {
+        label: 'Assignments',
+        path: '/student/assignments',
+        end: true,
+        roles: ['STUDENT'],
+        section: SCHOOL_STUDENT_NAVIGATION_GROUPS.LEARNING.label,
+    },
+    {
+        label: 'Assessments & Results',
+        path: '/student/assessments',
+        end: true,
+        roles: ['STUDENT'],
+        section: SCHOOL_STUDENT_NAVIGATION_GROUPS.LEARNING.label,
+    },
+    {
+        label: 'Attendance History',
+        path: '/student/attendance',
+        end: true,
+        roles: ['STUDENT'],
+        section: SCHOOL_STUDENT_NAVIGATION_GROUPS.LEARNING.label,
+    },
+    {
+        label: 'Financial Overview',
+        path: '/student/finance',
+        end: true,
+        roles: ['STUDENT'],
+        section: SCHOOL_STUDENT_NAVIGATION_GROUPS.FINANCE.label,
+    },
     {
         label: 'Financial Dashboard',
         path: '/accountant',
@@ -268,4 +445,4 @@ export const SCHOOL_NAVIGATION_ITEMS: NavItem[] = [
         permissions: [...SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS.REPORTS],
         section: SCHOOL_ACCOUNTANT_NAVIGATION_GROUPS.REPORTS.label,
     },
-];
+];

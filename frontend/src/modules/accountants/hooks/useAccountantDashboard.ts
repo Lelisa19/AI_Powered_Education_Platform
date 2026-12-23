@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTenantContext } from '../../../app/providers/TenantProvider';
 import { PERMISSIONS } from '../../../constants/permissions';
 import { useAuth } from '../../../hooks/useAuth';
@@ -11,6 +11,11 @@ import {
     listPayments,
 } from '../services/accountant-service';
 import type { FinancialReportSummary, PaymentRecord } from '../types/accountant.types';
+import {
+    deriveFinanceOwnerKey,
+    deriveSchoolFinanceIdentity,
+    shouldCommitScopedFinanceResponse,
+} from '../utils/finance-owner-scope';
 
 export interface AccountantDashboardState {
     // Report Summary Metrics
@@ -28,10 +33,27 @@ export interface AccountantDashboardState {
     // Permissions
     canReadPayments: boolean;
     canVerifyPayments: boolean;
+    canReadStudents: boolean;
     canReadReports: boolean;
 
     // Action
     reload: () => void;
+}
+
+interface DashboardSummaryState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    summary: FinancialReportSummary | null;
+    error: string | null;
+    isBackendUnavailable: boolean;
+}
+
+interface DashboardPaymentsState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    recentPayments: PaymentRecord[];
+    error: string | null;
+    isBackendUnavailable: boolean;
 }
 
 export function useAccountantDashboard(): AccountantDashboardState {
@@ -41,127 +63,220 @@ export function useAccountantDashboard(): AccountantDashboardState {
 
     const canReadPayments = hasPermission(PERMISSIONS.PAYMENTS.READ);
     const canVerifyPayments = hasPermission(PERMISSIONS.PAYMENTS.VERIFY);
+    const canReadStudents = hasPermission(PERMISSIONS.STUDENTS.READ);
     const canReadReports = hasPermission(PERMISSIONS.REPORTS.READ);
 
-    const [summary, setSummary] = useState<FinancialReportSummary | null>(null);
-    const [summaryError, setSummaryError] = useState<string | null>(null);
-    const [isSummaryBackendUnavailable, setIsSummaryBackendUnavailable] = useState<boolean>(false);
-    const [settledSummaryKey, setSettledSummaryKey] = useState<string | null>(null);
+    const identity = useMemo(
+        () => deriveSchoolFinanceIdentity(user, tenantId, classification),
+        [classification, tenantId, user]
+    );
+    const summaryOwnerKey = deriveFinanceOwnerKey(
+        identity,
+        canReadReports,
+        PERMISSIONS.REPORTS.READ
+    );
+    const paymentsOwnerKey = deriveFinanceOwnerKey(
+        identity,
+        canReadPayments,
+        PERMISSIONS.PAYMENTS.READ
+    );
 
-    const [recentPayments, setRecentPayments] = useState<PaymentRecord[]>([]);
-    const [paymentsError, setPaymentsError] = useState<string | null>(null);
-    const [isPaymentsBackendUnavailable, setIsPaymentsBackendUnavailable] = useState<boolean>(false);
-    const [settledPaymentsKey, setSettledPaymentsKey] = useState<string | null>(null);
+    const [summaryState, setSummaryState] = useState<DashboardSummaryState>({
+        ownerKey: null,
+        requestKey: null,
+        summary: null,
+        error: null,
+        isBackendUnavailable: false,
+    });
+    const [paymentsState, setPaymentsState] = useState<DashboardPaymentsState>({
+        ownerKey: null,
+        requestKey: null,
+        recentPayments: [],
+        error: null,
+        isBackendUnavailable: false,
+    });
 
     const [reloadCounter, setReloadCounter] = useState<number>(0);
-    const requestVersionRef = useRef<number>(0);
+    const activeSummaryOwnerRef = useRef<string | null>(summaryOwnerKey);
+    const activePaymentsOwnerRef = useRef<string | null>(paymentsOwnerKey);
+    const summaryVersionRef = useRef<number>(0);
+    const paymentsVersionRef = useRef<number>(0);
 
-    const isSchoolPortal = user?.accountType === 'SCHOOL' && classification === 'SCHOOL' && Boolean(tenantId);
+    const summaryRequestKey = summaryOwnerKey ? `${summaryOwnerKey}|${reloadCounter}` : null;
+    const paymentsRequestKey = paymentsOwnerKey ? `${paymentsOwnerKey}|${reloadCounter}` : null;
 
-    const currentSummaryKey = isSchoolPortal && canReadReports ? `summary:${reloadCounter}` : 'summary:disabled';
-    const isSummaryLoading = isSchoolPortal && canReadReports && settledSummaryKey !== currentSummaryKey;
-
-    const currentPaymentsKey = isSchoolPortal && canReadPayments ? `payments:${reloadCounter}` : 'payments:disabled';
-    const isPaymentsLoading = isSchoolPortal && canReadPayments && settledPaymentsKey !== currentPaymentsKey;
+    const isSummaryLoading = Boolean(
+        summaryRequestKey && summaryState.requestKey !== summaryRequestKey
+    );
+    const isPaymentsLoading = Boolean(
+        paymentsRequestKey && paymentsState.requestKey !== paymentsRequestKey
+    );
 
     const reload = useCallback(() => {
         setReloadCounter((prev) => prev + 1);
     }, []);
 
     useEffect(() => {
-        if (!user || classification !== 'SCHOOL' || !tenantId) {
+        activeSummaryOwnerRef.current = summaryOwnerKey;
+        return () => {
+            summaryVersionRef.current += 1;
+        };
+    }, [summaryOwnerKey]);
+
+    useEffect(() => {
+        activePaymentsOwnerRef.current = paymentsOwnerKey;
+        return () => {
+            paymentsVersionRef.current += 1;
+        };
+    }, [paymentsOwnerKey]);
+
+    // 1. Fetch Financial Report Summary (if permitted)
+    useEffect(() => {
+        const currentVersion = ++summaryVersionRef.current;
+        if (!identity || !user || !summaryOwnerKey || !summaryRequestKey) {
             return;
         }
 
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = summaryOwnerKey;
         const abortController = new AbortController();
-        const signal = abortController.signal;
 
-        const summaryCycleKey = `summary:${reloadCounter}`;
-        const paymentsCycleKey = `payments:${reloadCounter}`;
-
-        // 1. Fetch Financial Report Summary (if permitted)
-        if (canReadReports) {
-            getFinancialReportSummary(tenantId, user, signal)
-                .then((data) => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    setSummary(data);
-                    setSummaryError(null);
-                    setIsSummaryBackendUnavailable(false);
-                    setSettledSummaryKey(summaryCycleKey);
-                })
-                .catch((error: unknown) => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    if (error instanceof ApiError && error.isCancellation) return;
-
-                    setSummary(null);
-                    if (isFinanceBackendUnavailableError(error)) {
-                        setIsSummaryBackendUnavailable(true);
-                        setSummaryError(
-                            'Financial summary endpoint (/finance/reports/summary) is not yet active on the backend.'
-                        );
-                    } else {
-                        setIsSummaryBackendUnavailable(false);
-                        setSummaryError(
-                            formatFinanceOperationError(
-                                error,
-                                'Unable to load financial report summary.'
-                            )
-                        );
-                    }
-                    setSettledSummaryKey(summaryCycleKey);
+        getFinancialReportSummary(identity.tenantId, user, abortController.signal)
+            .then((data) => {
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeSummaryOwnerRef.current,
+                        capturedOwner,
+                        summaryVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setSummaryState({
+                    ownerKey: capturedOwner,
+                    requestKey: summaryRequestKey,
+                    summary: data,
+                    error: null,
+                    isBackendUnavailable: false,
                 });
-        }
+            })
+            .catch((error: unknown) => {
+                if (error instanceof ApiError && error.isCancellation) return;
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeSummaryOwnerRef.current,
+                        capturedOwner,
+                        summaryVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
 
-        // 2. Fetch Recent Payments (if permitted)
-        if (canReadPayments) {
-            listPayments({ limit: 5 }, tenantId, user, signal)
-                .then((data) => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    setRecentPayments(data.items);
-                    setPaymentsError(null);
-                    setIsPaymentsBackendUnavailable(false);
-                    setSettledPaymentsKey(paymentsCycleKey);
-                })
-                .catch((error: unknown) => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    if (error instanceof ApiError && error.isCancellation) return;
-
-                    setRecentPayments([]);
-                    if (isFinanceBackendUnavailableError(error)) {
-                        setIsPaymentsBackendUnavailable(true);
-                        setPaymentsError(
-                            'Payments endpoint (/finance/payments) is not yet active on the backend.'
-                        );
-                    } else {
-                        setIsPaymentsBackendUnavailable(false);
-                        setPaymentsError(
-                            formatFinanceOperationError(
-                                error,
-                                'Unable to load recent payment transactions.'
-                            )
-                        );
-                    }
-                    setSettledPaymentsKey(paymentsCycleKey);
+                const backendUnavailable = isFinanceBackendUnavailableError(error);
+                setSummaryState({
+                    ownerKey: capturedOwner,
+                    requestKey: summaryRequestKey,
+                    summary: null,
+                    isBackendUnavailable: backendUnavailable,
+                    error: backendUnavailable
+                        ? 'Financial summary endpoint (/finance/reports/summary) is not yet active on the backend.'
+                        : formatFinanceOperationError(
+                              error,
+                              'Unable to load financial report summary.'
+                          ),
                 });
-        }
+            });
 
         return () => {
             abortController.abort();
         };
-    }, [user, tenantId, classification, canReadReports, canReadPayments, reloadCounter]);
+    }, [identity, user, summaryOwnerKey, summaryRequestKey]);
+
+    // 2. Fetch Recent Payments (if permitted)
+    useEffect(() => {
+        const currentVersion = ++paymentsVersionRef.current;
+        if (!identity || !user || !paymentsOwnerKey || !paymentsRequestKey) {
+            return;
+        }
+
+        const capturedOwner = paymentsOwnerKey;
+        const abortController = new AbortController();
+
+        listPayments({ limit: 5 }, identity.tenantId, user, abortController.signal)
+            .then((data) => {
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activePaymentsOwnerRef.current,
+                        capturedOwner,
+                        paymentsVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setPaymentsState({
+                    ownerKey: capturedOwner,
+                    requestKey: paymentsRequestKey,
+                    recentPayments: data.items,
+                    error: null,
+                    isBackendUnavailable: false,
+                });
+            })
+            .catch((error: unknown) => {
+                if (error instanceof ApiError && error.isCancellation) return;
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activePaymentsOwnerRef.current,
+                        capturedOwner,
+                        paymentsVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+
+                const backendUnavailable = isFinanceBackendUnavailableError(error);
+                setPaymentsState({
+                    ownerKey: capturedOwner,
+                    requestKey: paymentsRequestKey,
+                    recentPayments: [],
+                    isBackendUnavailable: backendUnavailable,
+                    error: backendUnavailable
+                        ? 'Payments endpoint (/finance/payments) is not yet active on the backend.'
+                        : formatFinanceOperationError(
+                              error,
+                              'Unable to load recent payment transactions.'
+                          ),
+                });
+            });
+
+        return () => {
+            abortController.abort();
+        };
+    }, [identity, user, paymentsOwnerKey, paymentsRequestKey]);
+
+    const isSummaryOwned =
+        Boolean(summaryOwnerKey) && summaryState.ownerKey === summaryOwnerKey;
+    const isPaymentsOwned =
+        Boolean(paymentsOwnerKey) && paymentsState.ownerKey === paymentsOwnerKey;
 
     return {
-        summary,
+        summary: isSummaryOwned ? summaryState.summary : null,
         isSummaryLoading,
-        summaryError,
-        isSummaryBackendUnavailable,
-        recentPayments,
+        summaryError: isSummaryOwned ? summaryState.error : null,
+        isSummaryBackendUnavailable: isSummaryOwned ? summaryState.isBackendUnavailable : false,
+        recentPayments: isPaymentsOwned ? paymentsState.recentPayments : [],
         isPaymentsLoading,
-        paymentsError,
-        isPaymentsBackendUnavailable,
+        paymentsError: isPaymentsOwned ? paymentsState.error : null,
+        isPaymentsBackendUnavailable: isPaymentsOwned ? paymentsState.isBackendUnavailable : false,
         canReadPayments,
         canVerifyPayments,
+        canReadStudents,
         canReadReports,
         reload,
     };

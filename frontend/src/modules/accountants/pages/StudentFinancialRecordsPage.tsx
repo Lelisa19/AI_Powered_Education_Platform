@@ -1,10 +1,14 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DashboardPageHeader } from '../../../components/Dashboards/DashboardPageHeader';
+import { SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS } from '../../../constants/permissions';
+import { usePermissions } from '../../../hooks/usePermissions';
+import { PaymentCreationModal } from '../components/PaymentCreationModal';
 import { StudentFinancialLedgerModal } from '../components/StudentFinancialLedgerModal';
 import { BalanceStatusBadge } from '../components/PaymentStatusBadge';
 import { useStudentFinancialRecords } from '../hooks/useStudentFinancialRecords';
-import type { StudentBalanceSummary } from '../types/accountant.types';
+import { fromMinorUnits, toMinorUnits } from '../schemas/accountant-schema';
+import type { PaymentRecord, StudentBalanceSummary } from '../types/accountant.types';
 import {
     formatCurrencyETB,
     formatPaymentDate,
@@ -12,6 +16,10 @@ import {
 } from '../utils/currency-formatters';
 
 export const StudentFinancialRecordsPage: React.FC = () => {
+    const { hasAnyPermission } = usePermissions();
+    const canAccessPayments = hasAnyPermission([
+        ...SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS.PAYMENTS,
+    ]);
     const {
         records,
         pagination,
@@ -24,12 +32,19 @@ export const StudentFinancialRecordsPage: React.FC = () => {
         setOverdueOnly,
         resetFilters,
         reload,
+        canCreatePayments,
         hasRequiredPermissions,
     } = useStudentFinancialRecords();
 
     // Selected student for Ledger modal
     const [selectedStudent, setSelectedStudent] = useState<StudentBalanceSummary | null>(null);
     const [isLedgerOpen, setIsLedgerOpen] = useState(false);
+
+    // Payment creation modal state (gated by payments.create)
+    const [paymentModalTarget, setPaymentModalTarget] = useState<{
+        student: StudentBalanceSummary | null;
+    } | null>(null);
+    const [paymentFeedback, setPaymentFeedback] = useState<string | null>(null);
 
     const handleOpenLedger = (student: StudentBalanceSummary) => {
         setSelectedStudent(student);
@@ -41,10 +56,31 @@ export const StudentFinancialRecordsPage: React.FC = () => {
         setIsLedgerOpen(false);
     };
 
-    // Calculate aggregate metrics from currently listed items
-    const totalAssignedSum = records.reduce((acc, r) => acc + r.totalAssignedFees, 0);
-    const totalVerifiedSum = records.reduce((acc, r) => acc + r.totalVerifiedPayments, 0);
-    const totalOutstandingSum = records.reduce((acc, r) => acc + r.outstandingBalance, 0);
+    const handleOpenCreatePayment = (student: StudentBalanceSummary | null) => {
+        if (!canCreatePayments || !hasRequiredPermissions) return;
+        setPaymentFeedback(null);
+        setPaymentModalTarget({ student });
+    };
+
+    const handlePaymentCreated = (created: PaymentRecord) => {
+        setPaymentFeedback(
+            `Payment ${created.id} (${formatCurrencyETB(
+                created.amount
+            )}) recorded with status PENDING_VERIFICATION. Balances will update after verification.`
+        );
+        reload();
+    };
+
+    // Calculate aggregate metrics from currently listed items using integer minor units
+    const totalAssignedSum = fromMinorUnits(
+        records.reduce((acc, r) => acc + toMinorUnits(r.totalAssignedFees), 0)
+    );
+    const totalVerifiedSum = fromMinorUnits(
+        records.reduce((acc, r) => acc + toMinorUnits(r.totalVerifiedPayments), 0)
+    );
+    const totalOutstandingSum = fromMinorUnits(
+        records.reduce((acc, r) => acc + toMinorUnits(r.outstandingBalance), 0)
+    );
     const overdueCount = records.filter((r) => r.isOverdue).length;
 
     return (
@@ -78,17 +114,48 @@ export const StudentFinancialRecordsPage: React.FC = () => {
                         </svg>
                         Refresh
                     </button>
-                    <Link
-                        to="/accountant/payments"
-                        className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white shadow-sm hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
-                    >
-                        <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
-                        </svg>
-                        Verification Queue
-                    </Link>
+                    {canAccessPayments && (
+                        <Link
+                            to="/accountant/payments"
+                            className="inline-flex items-center gap-1.5 rounded-md border border-gray-300 bg-white px-3.5 py-2 text-xs font-medium text-gray-700 shadow-sm hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
+                        >
+                            <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                            </svg>
+                            Verification Queue
+                        </Link>
+                    )}
+                    {hasRequiredPermissions && canCreatePayments && (
+                        <button
+                            type="button"
+                            onClick={() => handleOpenCreatePayment(null)}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs font-medium text-white shadow-sm hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
+                        >
+                            <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+                            </svg>
+                            Record Payment
+                        </button>
+                    )}
                 </div>
             </div>
+
+            {paymentFeedback && (
+                <div
+                    className="flex items-center justify-between rounded-lg border border-green-200 bg-green-50 p-3.5 text-xs text-green-800 shadow-sm"
+                    role="status"
+                >
+                    <span>{paymentFeedback}</span>
+                    <button
+                        type="button"
+                        onClick={() => setPaymentFeedback(null)}
+                        className="ml-4 font-bold text-green-700 hover:text-green-900"
+                        aria-label="Dismiss payment confirmation"
+                    >
+                        &times;
+                    </button>
+                </div>
+            )}
 
             {/* Backend Unavailable Notice Banner */}
             {isBackendUnavailable && (
@@ -106,16 +173,16 @@ export const StudentFinancialRecordsPage: React.FC = () => {
             )}
 
             {/* Permission Denial Fallback */}
-            {!hasRequiredPermissions && (
+            {!hasRequiredPermissions ? (
                 <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-xs text-red-700">
                     <p className="font-semibold">Access Restricted</p>
                     <p className="mt-0.5">
                         Viewing student financial records requires both <code>payments.read</code> and <code>students.read</code> permissions. Please contact your School Administrator if you believe this is in error.
                     </p>
                 </div>
-            )}
-
-            {/* Filter and Search Bar */}
+            ) : (
+                <>
+                    {/* Filter and Search Bar */}
             <div className="rounded-lg border border-gray-200 bg-white p-4 shadow-sm space-y-3">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     {/* Search Input */}
@@ -396,16 +463,30 @@ export const StudentFinancialRecordsPage: React.FC = () => {
 
                                     {/* Actions */}
                                     <td className="px-4 py-3.5 text-right">
-                                        <button
-                                            type="button"
-                                            onClick={() => handleOpenLedger(record)}
-                                            className="inline-flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 shadow-sm hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2"
-                                        >
-                                            <svg className="h-3.5 w-3.5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                                            </svg>
-                                            View Ledger
-                                        </button>
+                                        <div className="inline-flex items-center justify-end gap-1.5">
+                                            {hasRequiredPermissions && canCreatePayments && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleOpenCreatePayment(record)}
+                                                    className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 shadow-sm hover:bg-blue-100 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
+                                                >
+                                                    <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+                                                    </svg>
+                                                    Record Payment
+                                                </button>
+                                            )}
+                                            <button
+                                                type="button"
+                                                onClick={() => handleOpenLedger(record)}
+                                                className="inline-flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 shadow-sm hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2"
+                                            >
+                                                <svg className="h-3.5 w-3.5 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                                                </svg>
+                                                View Ledger
+                                            </button>
+                                        </div>
                                     </td>
                                 </tr>
                             ))}
@@ -451,6 +532,8 @@ export const StudentFinancialRecordsPage: React.FC = () => {
                     </div>
                 )}
             </div>
+                </>
+            )}
 
             {/* Individual Student Financial Ledger Modal */}
             {isLedgerOpen && selectedStudent && (
@@ -459,6 +542,17 @@ export const StudentFinancialRecordsPage: React.FC = () => {
                     isOpen={isLedgerOpen}
                     initialSummary={selectedStudent}
                     onClose={handleCloseLedger}
+                />
+            )}
+
+            {/* Payment Creation & Receipt Submission Modal */}
+            {paymentModalTarget && hasRequiredPermissions && canCreatePayments && (
+                <PaymentCreationModal
+                    isOpen={Boolean(paymentModalTarget)}
+                    initialStudent={paymentModalTarget.student}
+                    preloadedStudents={records}
+                    onSuccess={handlePaymentCreated}
+                    onClose={() => setPaymentModalTarget(null)}
                 />
             )}
         </div>

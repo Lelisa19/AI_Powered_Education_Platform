@@ -1,9 +1,15 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DashboardEmptyState } from '../../../components/Dashboards/DashboardEmptyState';
 import { DashboardOverviewCard } from '../../../components/Dashboards/DashboardOverviewCard';
 import { DashboardPageHeader } from '../../../components/Dashboards/DashboardPageHeader';
 import { PLATFORM_PERMISSIONS } from '../../../constants/permissions';
 import { usePermissions } from '../../../hooks/usePermissions';
+import {
+    isPlatformRequestCancellation,
+    shouldCommitScopedPlatformResponse,
+    usePlatformOwnerKey,
+    type PlatformOwnerScopeOptions,
+} from '../../platform-admin/utils/platform-owner-scope';
 import type { PaginationMeta } from '../../../types/api.types';
 import { DomainDetailModal } from '../components/DomainDetailModal';
 import { DomainVerificationBadge } from '../components/DomainVerificationBadge';
@@ -21,6 +27,12 @@ import {
 import { formatDomainDate, formatDomainVerificationLabel } from '../utils/domain-formatters';
 
 const DEFAULT_PAGE_SIZE = 10;
+const EMPTY_DOMAINS: ManagedDomain[] = [];
+
+const DOMAINS_PAGE_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'domains-page',
+    requiredPermissions: [PLATFORM_PERMISSIONS.DOMAINS_MANAGE],
+};
 
 interface DomainQueryState {
     page: number;
@@ -33,9 +45,28 @@ interface DomainFetchError {
     isBackendUnavailable: boolean;
 }
 
+interface ScopedDomainsState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    commitVersion: number;
+    domains: ManagedDomain[];
+    pagination: PaginationMeta | null;
+    fetchError: DomainFetchError | null;
+}
+
+const EMPTY_SCOPED_DOMAINS_STATE: ScopedDomainsState = {
+    ownerKey: null,
+    requestKey: null,
+    commitVersion: 0,
+    domains: EMPTY_DOMAINS,
+    pagination: null,
+    fetchError: null,
+};
+
 export const DomainsPage: React.FC = () => {
     const { hasPermission } = usePermissions();
     const canManageDomains = hasPermission(PLATFORM_PERMISSIONS.DOMAINS_MANAGE);
+    const ownerKey = usePlatformOwnerKey(DOMAINS_PAGE_OWNER_SCOPE);
 
     const [query, setQuery] = useState<DomainQueryState>({
         page: 1,
@@ -45,60 +76,170 @@ export const DomainsPage: React.FC = () => {
     const [searchInput, setSearchInput] = useState('');
     const [reloadCounter, setReloadCounter] = useState(0);
 
-    const [domains, setDomains] = useState<ManagedDomain[]>([]);
-    const [pagination, setPagination] = useState<PaginationMeta | null>(null);
-    const [isLoading, setIsLoading] = useState(true);
-    const [fetchError, setFetchError] = useState<DomainFetchError | null>(null);
+    const [directoryState, setDirectoryState] = useState<ScopedDomainsState>(
+        EMPTY_SCOPED_DOMAINS_STATE
+    );
 
     const [isRegisterModalOpen, setIsRegisterModalOpen] = useState(false);
     const [selectedDomain, setSelectedDomain] = useState<ManagedDomain | null>(null);
     const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
+    const activeOwnerRef = useRef<string | null>(ownerKey);
     const requestVersionRef = useRef(0);
+    const isMountedRef = useRef(true);
 
     useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
+
+    const queryKey = useMemo(() => JSON.stringify(query), [query]);
+    const requestKey = ownerKey ? `${ownerKey}::${queryKey}::${reloadCounter}` : null;
+
+    useEffect(() => {
+        activeOwnerRef.current = ownerKey;
+        const leavingOwnerKey = ownerKey;
+
+        return () => {
+            const leavingVersion = requestVersionRef.current;
+            if (activeOwnerRef.current === leavingOwnerKey) {
+                activeOwnerRef.current = null;
+            }
+            requestVersionRef.current += 1;
+
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    if (!isMountedRef.current) return;
+                    setDirectoryState((prev) =>
+                        prev.ownerKey === leavingOwnerKey && prev.commitVersion <= leavingVersion
+                            ? EMPTY_SCOPED_DOMAINS_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [ownerKey]);
+
+    useEffect(() => {
+        if (!requestKey || !ownerKey) return;
+
+        const controller = new AbortController();
+        const capturedOwnerKey = ownerKey;
+        const capturedRequestKey = requestKey;
         const currentVersion = ++requestVersionRef.current;
 
-        listDomains({
-            page: query.page,
-            limit: DEFAULT_PAGE_SIZE,
-            search: query.search || undefined,
-            verificationStatus: query.verificationStatus || undefined,
-        })
+        listDomains(
+            {
+                page: query.page,
+                limit: DEFAULT_PAGE_SIZE,
+                search: query.search || undefined,
+                verificationStatus: query.verificationStatus || undefined,
+            },
+            controller.signal
+        )
             .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setDomains(response.items);
-                setPagination(response.pagination);
-                setFetchError(null);
-            })
-            .catch((error: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setDomains([]);
-                setPagination(null);
-                setFetchError({
-                    isBackendUnavailable: isDomainBackendUnavailableError(error),
-                    message:
-                        error instanceof Error && error.message
-                            ? error.message
-                            : 'Failed to load domain directory.',
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        requestVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setDirectoryState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    domains: response.items,
+                    pagination: response.pagination,
+                    fetchError: null,
                 });
             })
-            .finally(() => {
-                if (currentVersion === requestVersionRef.current) {
-                    setIsLoading(false);
+            .catch((error: unknown) => {
+                if (isPlatformRequestCancellation(error, controller.signal)) {
+                    if (
+                        !controller.signal.aborted &&
+                        shouldCommitScopedPlatformResponse(
+                            activeOwnerRef.current,
+                            capturedOwnerKey,
+                            requestVersionRef.current,
+                            currentVersion,
+                            false
+                        )
+                    ) {
+                        setDirectoryState((prev) =>
+                            prev.ownerKey === capturedOwnerKey
+                                ? { ...prev, requestKey: capturedRequestKey }
+                                : {
+                                      ...EMPTY_SCOPED_DOMAINS_STATE,
+                                      ownerKey: capturedOwnerKey,
+                                      requestKey: capturedRequestKey,
+                                      commitVersion: currentVersion,
+                                  }
+                        );
+                    }
+                    return;
                 }
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        requestVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setDirectoryState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    domains: EMPTY_DOMAINS,
+                    pagination: null,
+                    fetchError: {
+                        isBackendUnavailable: isDomainBackendUnavailableError(error),
+                        message:
+                            error instanceof Error && error.message
+                                ? error.message
+                                : 'Failed to load domain directory.',
+                    },
+                });
             });
-    }, [query, reloadCounter]);
 
-    const triggerReload = useCallback((nextQuery?: DomainQueryState) => {
-        setIsLoading(true);
-        setFetchError(null);
-        if (nextQuery) {
-            setQuery(nextQuery);
-        } else {
-            setReloadCounter((count) => count + 1);
-        }
-    }, []);
+        return () => {
+            controller.abort();
+        };
+    }, [requestKey, ownerKey, query]);
+
+    const isOwnerMatch = Boolean(ownerKey && directoryState.ownerKey === ownerKey);
+    const domains = isOwnerMatch ? directoryState.domains : EMPTY_DOMAINS;
+    const pagination = isOwnerMatch ? directoryState.pagination : null;
+    const fetchError = isOwnerMatch ? directoryState.fetchError : null;
+    const isLoading =
+        Boolean(requestKey) && !(isOwnerMatch && directoryState.requestKey === requestKey);
+
+    const triggerReload = useCallback(
+        (nextQuery?: DomainQueryState) => {
+            const currentOwner = activeOwnerRef.current;
+            if (!currentOwner) return;
+
+            setDirectoryState((prev) =>
+                prev.ownerKey === currentOwner ? { ...prev, fetchError: null } : prev
+            );
+            if (nextQuery) {
+                setQuery(nextQuery);
+            } else {
+                setReloadCounter((count) => count + 1);
+            }
+        },
+        []
+    );
 
     const handleSearchSubmit = (event: React.FormEvent<HTMLFormElement>) => {
         event.preventDefault();
@@ -143,8 +284,18 @@ export const DomainsPage: React.FC = () => {
     };
 
     const handleDomainUpdated = (updatedDomain: ManagedDomain, notice?: string) => {
-        setDomains((prev) =>
-            prev.map((item) => (item.id === updatedDomain.id ? updatedDomain : item))
+        const currentOwner = activeOwnerRef.current;
+        if (!currentOwner) return;
+
+        setDirectoryState((prev) =>
+            prev.ownerKey === currentOwner
+                ? {
+                      ...prev,
+                      domains: prev.domains.map((item) =>
+                          item.id === updatedDomain.id ? updatedDomain : item
+                      ),
+                  }
+                : prev
         );
         setSelectedDomain(updatedDomain);
         if (notice) {

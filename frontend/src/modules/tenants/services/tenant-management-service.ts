@@ -158,7 +158,7 @@ function rethrowNormalizedApiError(error: unknown): never {
 }
 
 export function isTenantBackendUnavailableError(error: unknown): boolean {
-    if (!(error instanceof ApiError)) {
+    if (!(error instanceof ApiError) || error.isCancellation) {
         return false;
     }
 
@@ -175,7 +175,10 @@ export function isTenantBackendUnavailableError(error: unknown): boolean {
  * Fetches paginated school tenants for Platform Admin management.
  * Fails closed when the backend endpoint is unavailable or returns malformed payloads.
  */
-export async function listTenants(query: ListTenantsQuery = {}): Promise<TenantListResponse> {
+export async function listTenants(
+    query: ListTenantsQuery = {},
+    signal?: AbortSignal
+): Promise<TenantListResponse> {
     const params: Record<string, string | number> = {};
 
     if (query.page !== undefined) {
@@ -204,7 +207,10 @@ export async function listTenants(query: ListTenantsQuery = {}): Promise<TenantL
     }
 
     try {
-        const response = await apiClient.get<unknown>(API_ENDPOINTS.TENANTS.BASE, { params });
+        const response = await apiClient.get<unknown>(API_ENDPOINTS.TENANTS.BASE, {
+            params,
+            ...(signal ? { signal } : {}),
+        });
         return parseTenantListResponse(response.data);
     } catch (error: unknown) {
         rethrowNormalizedApiError(error);
@@ -229,11 +235,17 @@ export async function createTenant(request: CreateTenantRequest): Promise<Tenant
 /**
  * Retrieves detailed information for a specific school tenant by server ID.
  */
-export async function getTenantById(tenantId: string): Promise<TenantDetailResponse> {
+export async function getTenantById(
+    tenantId: string,
+    signal?: AbortSignal
+): Promise<TenantDetailResponse> {
     const normalizedId = assertNonEmptyTrimmed(tenantId, 'Tenant ID');
 
     try {
-        const response = await apiClient.get<unknown>(API_ENDPOINTS.TENANTS.BY_ID(normalizedId));
+        const response = await apiClient.get<unknown>(
+            API_ENDPOINTS.TENANTS.BY_ID(normalizedId),
+            signal ? { signal } : undefined
+        );
         return parseTenantDetailResponse(response.data);
     } catch (error: unknown) {
         rethrowNormalizedApiError(error);

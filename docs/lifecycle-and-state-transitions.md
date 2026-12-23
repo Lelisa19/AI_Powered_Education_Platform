@@ -1,0 +1,179 @@
+# Lifecycle & State Transition Contracts
+
+**Document ID**: `Step-8.6B / Doc-5`  
+**Purpose**: Specify authoritative status enums, permitted transitions, preconditions, role/permission requirements, reversibility, audit mandates, and historical preservation invariants across all calendar, academic, enrollment, LMS, and financial entities.  
+**Scope**: All five platform roles (`PLATFORM_ADMIN`, `SCHOOL_ADMIN`, `SCHOOL_ACCOUNTANT`, `TEACHER`, `STUDENT`).  
+**Revision Status**: Draft for Step 8.6B Architectural Review (`2026-12-19`). Distinct status enums are preserved intentionally; unresolved policy edge cases are marked `Decision Required`.
+
+---
+
+## 1. Source Files Inspected
+
+- `frontend/src/modules/academic/types/academic-structure.types.ts`
+- `frontend/src/modules/academic/schemas/academic-structure-schema.ts`
+- `frontend/src/modules/programs-courses/types/programs-courses.types.ts`
+- `frontend/src/modules/programs-courses/schemas/programs-courses-schema.ts`
+- `frontend/src/modules/enrollment/types/enrollment.types.ts`
+- `frontend/src/modules/enrollment/schemas/enrollment-schema.ts`
+- `frontend/src/modules/teachers/types/teacher-portal.types.ts`
+- `frontend/src/modules/teachers/schemas/teacher-portal-schema.ts`
+- `frontend/src/modules/student-portal/types/student-portal.types.ts`
+- `frontend/src/modules/student-portal/schemas/student-portal-schema.ts`
+- `frontend/src/modules/student-portal/services/student-portal-service.ts`
+- `frontend/src/modules/accountants/types/accountant.types.ts`
+- `frontend/src/modules/accountants/schemas/accountant-schema.ts`
+
+---
+
+## 2. Approved Decisions & Unresolved Assumptions Incorporated
+
+- **Decision A**: LMS entity lifecycles operate on canonical `offeringId`; instructor membership changes do not delete or invalidate LMS artifacts.
+- **Decision B**: Only `PENDING_VERIFICATION -> VERIFIED` payments reduce outstanding balances; fee assignment statuses recompute atomically from verified payments.
+- **Decision E**: All transitions execute inside transaction-scoped PostgreSQL RLS contexts and check tenant ownership prior to state mutation.
+- **Decision F**:
+  - `COMPLETED`/`ARCHIVED` academic years block new enrollments and instructional edits.
+  - `COMPLETED`/`ARCHIVED` academic terms block instructional edits.
+  - Archiving an academic year while `ACTIVE` child terms exist is prohibited without an explicit closure procedure.
+  - Reopening a completed/archived period requires authorized administrative action and mandatory audit history.
+  - `PLANNED` periods allow draft preparation (`DRAFT` coursework, assessments, announcements), while prohibiting publishing, attendance recording, and student submissions until `ACTIVE`.
+  - Historical Student records on `COMPLETED` enrollments stay accessible read-only while blocking mutations (`POST` submission / status writes).
+  - Enrollment lifecycle (`EnrollmentLifecycleStatus`) and academic period (`AcademicCalendarStatus`) are strictly independent dimensions.
+- **Unresolved Assumptions**: Marked explicitly as **`Decision Required`** in individual tables (e.g., year-completion auto-cascade on active enrollments/terms, post-closure attendance correction window, refund lifecycle, `PENDING` enrollment approval flow).
+
+---
+
+## 3. Academic Years (`AcademicCalendarStatus`)
+
+**Enum**: `'PLANNED' | 'ACTIVE' | 'COMPLETED' | 'ARCHIVED'`  
+**Existing Schema Baseline**: `academic-structure-schema.ts:48-55` (`CALENDAR_STATUS_TRANSITIONS`).
+
+| Transition | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(new)` -> `PLANNED` \| `ACTIVE` | `SCHOOL_ADMIN` (`academic_years.create`) | `startDate < endDate`, unique normalized `name`. If `ACTIVE`: `previousActiveAcademicYear` handling (`academic-structure.types.ts:143`) — *see Unresolved Policy* | Yes | Yes (`updatedBy` + audit log) | Record persisted |
+| `PLANNED` -> `ACTIVE` | `SCHOOL_ADMIN` (`academic_years.activate`) | Valid dates; resolves previous active year transition if single-active policy applies | Yes (`-> COMPLETED/ARCHIVED`) | Yes | Terms/offerings ready to activate |
+| `PLANNED` -> `ARCHIVED` | `SCHOOL_ADMIN` (`academic_years.activate`) | **Decision F Rule**: No `ACTIVE` child terms exist (`409` otherwise) | Yes (`ARCHIVED -> PLANNED`) | Yes | Unused draft years may later be deleted only if `0` child terms/enrollments/offerings |
+| `ACTIVE` -> `COMPLETED` | `SCHOOL_ADMIN` (`academic_years.activate`) | **Decision Required**: Clarify whether `ACTIVE` child terms or `ACTIVE` enrollments block year completion vs. require batch close/cascade first | Yes (`COMPLETED -> ACTIVE` reopen) | Yes (**mandatory audit reason recommended**) | Locks new enrollments, transfers, program changes, & LMS instructional writes; student/teacher history preserved read-only |
+| `ACTIVE` \| `COMPLETED` -> `ARCHIVED` | `SCHOOL_ADMIN` (`academic_years.activate`) | **Decision F Mandatory**: Zero `ACTIVE` child terms remain (must complete/archive terms first via explicit closure workflow or `409`) | Yes (`ARCHIVED -> PLANNED` only via reopen) | Yes (**mandatory audit reason + record**) | Strictly immutable historical read-only archive |
+| `COMPLETED` -> `ACTIVE` *(Reopen)* | Authorized `SCHOOL_ADMIN` (`academic_years.activate` + **Decision Required** on elevated/audit rule) | Explicitly authorized reopen action; conflicts with another `ACTIVE` year checked if single-active rule holds | Yes | **Mandatory Audit Log + reason** | Preserves all historical IDs & revisions |
+| `ARCHIVED` -> `PLANNED` *(Unarchive / Reopen)* | Authorized `SCHOOL_ADMIN` (`academic_years.activate`) | Explicit reopen action (`academic-structure-schema.ts:54`) | Yes | **Mandatory Audit Log + reason** | Historical links intact |
+| Deletion (`DELETE`) | `SCHOOL_ADMIN` (`academic_years.delete`) | Not `ACTIVE`; zero child terms, offerings, enrollments, or fee links (`evaluateAcademicYearDeleteEligibility`) | No (Hard delete of unused stub) | Yes | N/A (only unused records eligible) |
+
+---
+
+## 4. Academic Terms (`AcademicCalendarStatus`)
+
+**Enum**: `'PLANNED' | 'ACTIVE' | 'COMPLETED' | 'ARCHIVED'`  
+**Existing Schema Baseline**: `academic-structure-schema.ts:48-55`, `programs-courses-schema.ts:756-774`, `teacher-portal-schema.ts:305-316`.
+
+| Transition | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(new)` -> `PLANNED` \| `ACTIVE` | `SCHOOL_ADMIN` (`terms.create`) | Parent `AcademicYear` exists; dates strictly inside year & non-overlapping with sibling terms. Cannot create `ACTIVE` term under `COMPLETED`/`ARCHIVED` (or `PLANNED`? *Decision Required*) parent year | Yes | Yes | Preserved |
+| `PLANNED` -> `ACTIVE` | `SCHOOL_ADMIN` (`terms.activate`) | Parent `AcademicYear.status === 'ACTIVE'` (`409` if parent year `COMPLETED`/`ARCHIVED`; confirm `PLANNED` parent rule) | Yes | Yes | Unlocks publishing, attendance, & submissions for term offerings |
+| `ACTIVE` -> `COMPLETED` | `SCHOOL_ADMIN` (`terms.activate`) | Parent year open; blocks new instructional changes on term offerings (`Decision F`) | Yes (`COMPLETED -> ACTIVE` reopen) | **Mandatory Audit Log** (if reopened later) | Preserves all assessments, grades, attendance, & announcements read-only |
+| `PLANNED` \| `ACTIVE` \| `COMPLETED` -> `ARCHIVED` | `SCHOOL_ADMIN` (`terms.activate`) | Term not referenced as `SchoolSettings.academicDefaults.defaultTermId` (or cleared first) | Yes (`ARCHIVED -> PLANNED`) | **Mandatory Audit Log** | Strictly historical |
+| `COMPLETED` -> `ACTIVE` / `ARCHIVED` -> `PLANNED` | Authorized `SCHOOL_ADMIN` (`terms.activate`) | Parent year not `ARCHIVED`/`COMPLETED` | Yes | **Mandatory Audit Log + reason** | Preserves prior grade revision trails |
+| Deletion (`DELETE`) | `SCHOOL_ADMIN` (`terms.delete`) | Not `ACTIVE`; zero offerings/assessments/attendance/settings refs | No | Yes | Unused stubs only |
+
+---
+
+## 5. Enrollments (`EnrollmentLifecycleStatus`), Section Transfers & Program Changes
+
+**Enum**: `'PENDING' | 'ACTIVE' | 'SUSPENDED' | 'COMPLETED' | 'WITHDRAWN' | 'REJECTED'` (`enrollment.types.ts:10-16`).  
+**Note on `PENDING`**: `enrollment-schema.ts:124` explicitly defers self-enrollment approval transitions (`PENDING -> ACTIVE | REJECTED`) until Student Self-Enrollment UI is designed (`Decision Required`).
+
+| Transition | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(new)` -> `ACTIVE` *(Admin Enrollment)* | `SCHOOL_ADMIN` (`enrollments.create`) | Student `accountStatus === 'ACTIVE'`; Program/Course not `ARCHIVED`; `GRADE_BASED_PROGRAM` requires parent `AcademicYear` in `PLANNED \| ACTIVE` and max `1 ACTIVE` grade-based per student-year; `SKILL_BASED`/`STANDALONE` optionally associate `academicYearId`/`termId` (`Decision F`) | Transitionable to `SUSPENDED/COMPLETED/WITHDRAWN` | Yes (`createdBy`) | Persisted |
+| `ACTIVE` -> `SUSPENDED` | `SCHOOL_ADMIN` (`enrollments.update`) | Parent year (if present) not `COMPLETED`/`ARCHIVED`; non-blank `reason` (`suspendedReason`); blocks Student LMS mutations while suspended | Yes (`-> ACTIVE`) | Yes (`suspendedBy`, `suspendedAt`, `suspendedReason`) | Historical learning records remain intact; **Decision Required** on Student read visibility while `SUSPENDED` |
+| `SUSPENDED` -> `ACTIVE` | `SCHOOL_ADMIN` (`enrollments.update`) | Student account `ACTIVE`; parent year not `COMPLETED`/`ARCHIVED`; zero competing `ACTIVE` grade-based enrollment in same year | Yes | Yes (`updatedBy`) | Prior transfer/LMS history intact |
+| `ACTIVE` -> `COMPLETED` | `SCHOOL_ADMIN` (`enrollments.update`) | Parent year not `COMPLETED`/`ARCHIVED` (unless batch-closing year? *Decision Required*) | **No** (Strictly terminal per `enrollment-schema.ts:127`) | Yes (`completedBy`, `completedAt`, `completionNote`) | **Decision F Mandatory**: Student retains **read-only** historical access to courses, published assessments/grades, assignments, announcements, & attendance for this enrollment; mutations denied (`403`/`409`) |
+| `ACTIVE` \| `SUSPENDED` -> `WITHDRAWN` | `SCHOOL_ADMIN` (`enrollments.cancel`) | Parent year not `COMPLETED`/`ARCHIVED`; non-blank `reason` | **No** (Terminal) | Yes (`withdrawnBy`, `withdrawnAt`, `withdrawnReason`) | Preserved in enrollment audit log & Teacher historical scorebook participants (`isHistoricalParticipant`) |
+| **Section Transfer** (`Section A -> Section B` within `ACTIVE` Grade Program) | `SCHOOL_ADMIN` (`enrollments.update`) | `GRADE_BASED_PROGRAM`, `status === 'ACTIVE'`, parent year not `COMPLETED`/`ARCHIVED`, target section `ACTIVE` in same `academicClassId`, `targetSectionId !== currentSectionId`, `reason` required | New transfer required to reverse | **Immutable `EnrollmentSectionTransferRecord`** inserted (`enrollment.id` stays unchanged!) | Student LMS history from Section A offerings & prior transfers preserved |
+| **Program Change Request** (`PENDING` -> `APPROVED \| REJECTED`) | Create: `SCHOOL_ADMIN` (`enrollments.update`); Decide: `SCHOOL_ADMIN` (`enrollments.approve_program_change`) | Max `1 PENDING` request per `(student, year)`; target program `GRADE_BASED`, `ACTIVE`, different from source; year not `COMPLETED`/`ARCHIVED`. `APPROVE` atomically marks source `WITHDRAWN` + inserts new `ACTIVE` enrollment (`replacesEnrollmentId`) | `APPROVED`/`REJECTED` terminal | **Immutable `ProgramChangeRequestRecord`** (`requestedBy`, `reviewedBy`, `decisionNote`, `resultingEnrollmentId`) | Old enrollment + historical LMS records remain traceable via `replacesEnrollmentId` / `replacedByEnrollmentId` |
+
+---
+
+## 6. Course Offerings (`OfferingLifecycleStatus` + Period Status)
+
+**Enum**: `'ACTIVE' | 'INACTIVE' | 'ARCHIVED'` (`programs-courses.types.ts:4`) combined with parent `AcademicYear` / `AcademicTerm` status.
+
+| Transition / State | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(new)` -> `ACTIVE` | `SCHOOL_ADMIN` (`courses.assign_teachers` \| `programs.assign_teachers`) | Course/Program not `ARCHIVED`; referenced `AcademicYear`/`Term` not `COMPLETED`/`ARCHIVED`; unique offering key not violated (reuses canonical `offeringId` when adding co-instructor) | Yes | Yes | Preserved |
+| `ACTIVE` <-> `INACTIVE` -> `ARCHIVED` | `SCHOOL_ADMIN` (`programs.update` / `courses.update` — *Note: dedicated `/academic/offerings/:id/status` endpoint proposed in Doc 3*) | Cannot delete/archive cleanly if active enrollments depend on it without policy check | `INACTIVE <-> ACTIVE` yes; `ARCHIVED -> ACTIVE/INACTIVE` per `programs-courses-schema.ts:65` | Yes | All LMS coursework, assessments, attendance, & announcements anchored on `offeringId` stay intact |
+| Instructor Add/Remove (`OfferingInstructor`) | `SCHOOL_ADMIN` (`courses.assign_teachers` \| `programs.assign_teachers`) | Target teacher `ACTIVE` with `TEACHER` role; period not `COMPLETED`/`ARCHIVED` | Yes (reassign) | Yes (`assignedBy`) | Removing an instructor revokes offering access immediately without altering LMS records created on `offeringId` |
+
+---
+
+## 7. Coursework Assignments & Submissions
+
+### 7.1 Assignments (`TeacherCourseworkStatus`: `'DRAFT' | 'PUBLISHED' | 'CLOSED'`)
+| Transition | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(new)` -> `DRAFT` | Any active `OfferingInstructor` (`assignments.create`) | Period `PLANNED` or `ACTIVE` (`COMPLETED`/`ARCHIVED` blocked -> `409`) | Yes | Yes (`createdByTeacherId`) | Persisted on `offeringId` |
+| `(new)` -> `PUBLISHED` or `DRAFT` -> `PUBLISHED` | Active `OfferingInstructor` (`assignments.create` / `assignments.update`) | **Decision F Mandatory**: Relevant `AcademicYear` & `AcademicTerm` MUST be **`ACTIVE`** (`PLANNED` -> `409`; `COMPLETED`/`ARCHIVED` -> `409`) | Can close or remain visible; **Decision Required** on `PUBLISHED -> DRAFT` revert if student submissions already exist | Yes (`updatedByTeacherId`) | Shared with co-instructors; visible to Students |
+| `PUBLISHED` -> `CLOSED` (or edit metadata) | Active `OfferingInstructor` (`assignments.update`) | Period must be `ACTIVE` (closed period auto-locks) | Can reopen to `PUBLISHED` while period `ACTIVE` | Yes | Existing submissions preserved read-only |
+| Delete `DRAFT` | Active `OfferingInstructor` (`assignments.delete`) | `status === 'DRAFT'` and zero submissions | No | Yes | Only unsubmitted drafts removable |
+
+### 7.2 Submissions (`TeacherSubmissionStatus`: `'NOT_SUBMITTED' | 'SUBMITTED' | 'LATE' | 'GRADED' | 'RETURNED'`)
+| Transition | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `NOT_SUBMITTED` -> `SUBMITTED` \| `LATE` | Enrolled `STUDENT` (`accountStatus === 'ACTIVE'`) | **`Decision F Mandatory`**: Enrollment `status === 'ACTIVE'` (NOT `COMPLETED`/`SUSPENDED`/`WITHDRAWN`), relevant period **`ACTIVE`** (NOT `PLANNED`/`COMPLETED`/`ARCHIVED`), Assignment `status === 'PUBLISHED'`, `canSubmit === true`, valid `Idempotency-Key` | Resubmission only while not `GRADED` and `canResubmit === true` | Server timestamps `submittedAt` (`LATE` if `submittedAt > dueAt` while late submits allowed) | Immutable once graded; preserved in read-only history for `COMPLETED` enrollments |
+| `SUBMITTED` \| `LATE` \| `RETURNED` -> `GRADED` \| `RETURNED` | Active `OfferingInstructor` (`assignments.grade`) | Period `ACTIVE` (not `COMPLETED`/`ARCHIVED`); `0 <= score <= maxScore` | Editable by teacher while period `ACTIVE`; `RETURNED` may permit student resubmit if configured | Yes (`gradedAt`, `gradedByTeacherId`) | Preserved permanently |
+
+---
+
+## 8. Assessments (`TeacherAssessmentStatus`) & Assessment Results (`TeacherAssessmentScoreEntryStatus`)
+
+### 8.1 Assessments (`'DRAFT' | 'PUBLISHED' | 'CLOSED' | 'CANCELLED'`)
+| Transition | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(new)` -> `DRAFT` | Active `OfferingInstructor` (`assessments.create`) | Period `PLANNED` or `ACTIVE` (`COMPLETED`/`ARCHIVED` -> `409`) | Yes | Yes (`createdByTeacherId`) | Hidden from Students |
+| `(new)` -> `PUBLISHED` or `DRAFT -> PUBLISHED` | Active `OfferingInstructor` (`assessments.create` / `assessments.update`) | **Decision F Mandatory**: Period **`ACTIVE`** (`PLANNED` -> `409`; `COMPLETED`/`ARCHIVED` -> `409`) | Metadata status `PUBLISHED <-> CLOSED`; `CANCELLED` per policy | Yes | Visible to Students (scores still hidden until `resultsPublished === true`) |
+| `resultsPublished`: `false -> true` (First Publication) | Active `OfferingInstructor` (`assessments.grade` / `.update` per service) | Period `ACTIVE`; assessment not `DRAFT`/`CANCELLED`. **Latches `hasResultsEverBeenPublished = true` permanently** | Visibility toggle `resultsPublished: true -> false` allowed; latch NEVER resets (`teacher-portal.types.ts:302-307`) | Yes (`resultsPublishedByTeacherId`, `resultsPublishedAt`) | Exposes `ownResult` to enrolled Students (`ACTIVE` & `COMPLETED`) |
+| `DELETE` (`DRAFT` only) | Active `OfferingInstructor` (`assessments.delete`) | `status === 'DRAFT' && !hasResultsEverBeenPublished` (allowed even if period later locked per `Step 7.8F` / `teacher-owner-isolation` Test F!) | No | Yes | Only ungraded unpublished drafts |
+
+### 8.2 Assessment Results (`'UNGRADED' | 'SCORED' | 'ABSENT' | 'EXEMPT'`)
+| Operation | Actor & Permission | Preconditions | Audit & History Rules |
+| :--- | :--- | :--- | :--- |
+| Initial / Pre-Publication Score Entry (`PUT .../grades`) | Active `OfferingInstructor` (`assessments.grade`) | Period **`ACTIVE`**, `assessment.isGradesEditable === true`, score in `[0, maxScore]` (`2` decimals max) when `entryStatus === 'SCORED'` (`null` for `UNGRADED`/`ABSENT`/`EXEMPT`) | Writes revision log (`wasPostPublicationCorrection: false` if change tracking active; `correctionReason` optional before publication) |
+| Post-Publication Score Modification | Active `OfferingInstructor` (`assessments.grade`) | Period **`ACTIVE`**, `hasResultsEverBeenPublished === true`, **mandatory `correctionReason` (`5–300` chars)** | **Mandatory atomic insert into `TeacherAssessmentGradeRevision`** (`wasPostPublicationCorrection: true`, previous/new status, score, remarks, `correctionReason`, `changedByTeacherId`, `changedAt`) |
+
+---
+
+## 9. Attendance Sessions & Records (`TeacherAttendanceStatus`)
+
+**Enum**: `'PRESENT' | 'ABSENT' | 'LATE' | 'EXCUSED'` (`teacher-portal.types.ts:462`).
+
+| Transition | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(new)` -> Submitted Session (`POST /lms/attendance`) | Active `OfferingInstructor` (`attendance.create`) | **Decision F Mandatory**: Period **`ACTIVE`** (`PLANNED`/`COMPLETED`/`ARCHIVED` -> `409`); `attendanceDate <= schoolToday` (server clock); every `ACTIVE` eligible student marked; unique `(tenantId, offeringId, attendanceDate)` | Editable only via Correction while `session.isEditable === true` | Yes (`createdByTeacherId`, `submittedAt`) | Records linked to `(sessionId, enrollmentId)` preserved across future section transfers & enrollment completion |
+| Edit / Correction (`PATCH /lms/attendance/:sessionId`) | Active `OfferingInstructor` (`attendance.update`) | **`session.isEditable === true`** (server policy: period `ACTIVE` + optional edit window; see Open Decision on cutoff window), **mandatory `correctionReason` (`5–300` chars)**, `>= 1` status or note change | Re-correctable while `isEditable === true` | Yes (`updatedByTeacherId`, `updatedAt`, `correctionReason`) | Original creation audit (`createdByTeacherId`, `submittedAt`) preserved alongside updates |
+
+---
+
+## 10. Announcements (`TeacherAnnouncementStatus`)
+
+**Enum**: `'DRAFT' | 'PUBLISHED' | 'ARCHIVED'` (`teacher-portal.types.ts:658`).
+
+| Transition | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(new)` -> `DRAFT` | Active `OfferingInstructor` (`announcements.create` + `.read` per service) | Period `PLANNED` or `ACTIVE` (`COMPLETED`/`ARCHIVED` -> `409`) | Yes | Yes | Hidden from Students |
+| `(new)` / `DRAFT` -> `PUBLISHED` | Active `OfferingInstructor` (`announcements.publish` / `.create`) | **Decision F Mandatory**: Period **`ACTIVE`** (`PLANNED` -> `409`; `COMPLETED`/`ARCHIVED` -> `409`) | Editable (if `supportsRevisionHistory === true` -> sets `isEdited = true`) or Archivable | Yes (`publishedByTeacherId`, revision history required before allowing published edits) | Shared to Student `/student/announcements` |
+| `PUBLISHED` -> `ARCHIVED` | Active `OfferingInstructor` (`announcements.update` / `.delete`? Check policy — service uses `archiveMyAnnouncement`) | Currently `PUBLISHED`; period open (`not COMPLETED/ARCHIVED`) | **Decision Required** (`ARCHIVED -> PUBLISHED` restore?) | Yes (`archivedByTeacherId`, `archivedAt`) | Hidden from active Student feed while retained for audit |
+| `DELETE` (`DRAFT` only) | Active `OfferingInstructor` (`announcements.delete`) | `status === 'DRAFT'` | No | Yes | Drafts only |
+
+---
+
+## 11. Payments (`PaymentStatus`) & Fee Assignments (`FeeAssignmentStatus`)
+
+**Payment Enum**: `'PENDING_VERIFICATION' | 'VERIFIED' | 'REJECTED'`  
+**Fee Enum**: `'UNPAID' | 'PARTIALLY_PAID' | 'PAID' | 'OVERDUE' | 'WAIVED'`
+
+| Transition | Actor & Permission | Preconditions | Reversible? | Audit Required? | Historical Preservation & Financial Invariant |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `(new)` -> `PENDING_VERIFICATION` (`POST /finance/payments`) | `SCHOOL_ACCOUNTANT` (`payments.create`) | Student in tenant; `amountMinor > 0` integer; optional `feeAssignmentId` belongs to `(tenantId, studentId)` & status in `['UNPAID', 'PARTIALLY_PAID', 'OVERDUE']`; partial/due-date & anti-overpayment checks pass; `Idempotency-Key` verified | Finalized only via Verify or Reject | Yes (`createdByUserId`, `submittedAt`) | **Does NOT reduce `outstandingBalanceMinor` yet** (`totalPendingPaymentsMinor` increases) |
+| `PENDING_VERIFICATION` -> `VERIFIED` (`POST .../verification` `APPROVE`) | `SCHOOL_ACCOUNTANT` (`payments.verify` **only**) | Row locked (`SELECT FOR UPDATE`), still `PENDING_VERIFICATION`, overpayment re-checked atomically against current verified ledger | **Terminal** (unless future `payments.refund` reversal workflow added -> **Decision Required**) | Yes (`reviewedBy`, `reviewedAt`, optional `decisionNote`) | **Authoritatively reduces `outstandingBalanceMinor`**; recalculates linked `FeeAssignment.status` (`PARTIALLY_PAID` or `PAID`) inside same DB transaction |
+| `PENDING_VERIFICATION` -> `REJECTED` (`POST .../verification` `REJECT`) | `SCHOOL_ACCOUNTANT` (`payments.reject` **only**) | Row locked, still `PENDING_VERIFICATION`, **mandatory non-blank `note` (`rejectionReason`)** | **Terminal** (cashier must create a new payment entry if resubmitting) | Yes (`reviewedBy`, `reviewedAt`, `rejectionReason`) | Preserved permanently in Student & Accountant payment history (`totalRejectedPaymentsMinor`); balance unaffected |
+| `FeeAssignment`: `UNPAID` \| `OVERDUE` <-> `PARTIALLY_PAID` -> `PAID` | System on Payment `APPROVE` (or overdue job) | Server recomputes `paidVerifiedMinor` vs `totalAmountMinor` & `dueDate` | `PAID` terminal unless future refund/adjustment policy | Yes (payment verification audit) | Permanent financial obligation ledger |
+| `FeeAssignment` -> `WAIVED` | **Decision Required** (Administrative fee waiver workflow/permission not yet built in UI) | Zero conflicting verified overpayments | **Decision Required** | Mandatory audit log | Excluded from student `totalAssignedFeesMinor` (`student-portal-service.ts:4570`) |

@@ -30,8 +30,11 @@ export async function logout(): Promise<unknown> {
     return response.data;
 }
 
-export async function getCurrentUser(): Promise<AuthenticatedUser> {
-    const response = await apiClient.get<unknown>(API_ENDPOINTS.AUTH.ME);
+export async function getCurrentUser(signal?: AbortSignal): Promise<AuthenticatedUser> {
+    const response = await apiClient.get<unknown>(
+        API_ENDPOINTS.AUTH.ME,
+        signal ? { signal } : undefined
+    );
     // Do not cast blindly. Validate the raw payload through our strict runtime parser.
     return parseAuthenticatedUser(response.data);
 }

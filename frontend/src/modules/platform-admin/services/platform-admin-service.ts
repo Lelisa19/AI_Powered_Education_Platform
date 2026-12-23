@@ -264,9 +264,14 @@ export function isPlatformAdminBackendUnavailableError(error: unknown): boolean 
     );
 }
 
-export async function listPlatformAdmins(): Promise<PlatformAdminAccount[]> {
+export async function listPlatformAdmins(
+    signal?: AbortSignal
+): Promise<PlatformAdminAccount[]> {
     try {
-        const response = await apiClient.get<unknown>(API_ENDPOINTS.PLATFORM_ADMINS.BASE);
+        const response = await apiClient.get<unknown>(
+            API_ENDPOINTS.PLATFORM_ADMINS.BASE,
+            signal ? { signal } : undefined
+        );
         const payload = response.data;
         const items = Array.isArray(payload)
             ? payload
@@ -287,9 +292,14 @@ export async function listPlatformAdmins(): Promise<PlatformAdminAccount[]> {
     }
 }
 
-export async function listPlatformAdminInvitations(): Promise<PlatformAdminInvitation[]> {
+export async function listPlatformAdminInvitations(
+    signal?: AbortSignal
+): Promise<PlatformAdminInvitation[]> {
     try {
-        const response = await apiClient.get<unknown>(API_ENDPOINTS.PLATFORM_ADMINS.INVITATIONS);
+        const response = await apiClient.get<unknown>(
+            API_ENDPOINTS.PLATFORM_ADMINS.INVITATIONS,
+            signal ? { signal } : undefined
+        );
         const payload = response.data;
         const items = Array.isArray(payload)
             ? payload

@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTenantContext } from '../../../app/providers/TenantProvider';
+import { SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS } from '../../../constants/permissions';
 import { useAuth } from '../../../hooks/useAuth';
+import { usePermissions } from '../../../hooks/usePermissions';
 import { ApiError } from '../../../services/api/api-error';
 import {
     formatFinanceOperationError,
@@ -50,6 +52,11 @@ const StudentFinancialLedgerDialog: React.FC<StudentFinancialLedgerDialogProps> 
 }) => {
     const { user } = useAuth();
     const { tenantId } = useTenantContext();
+    const { hasAllPermissions } = usePermissions();
+
+    const hasRequiredPermissions = hasAllPermissions([
+        ...SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS.STUDENTS,
+    ]);
 
     const [history, setHistory] = useState<StudentPaymentHistoryResponse | null>(null);
     const [isLoading, setIsLoading] = useState(true);
@@ -61,8 +68,19 @@ const StudentFinancialLedgerDialog: React.FC<StudentFinancialLedgerDialogProps> 
 
     // Active ledger tab: 'OVERVIEW' | 'FEES' | 'PAYMENTS'
     const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'FEES' | 'PAYMENTS'>('OVERVIEW');
+    const closeButtonRef = useRef<HTMLButtonElement>(null);
 
     useEffect(() => {
+        if (isOpen) {
+            closeButtonRef.current?.focus();
+        }
+    }, [isOpen]);
+
+    useEffect(() => {
+        if (!hasRequiredPermissions) {
+            return;
+        }
+
         const abortController = new AbortController();
 
         getStudentPaymentHistory(studentId, tenantId, user, abortController.signal)
@@ -89,7 +107,7 @@ const StudentFinancialLedgerDialog: React.FC<StudentFinancialLedgerDialogProps> 
         return () => {
             abortController.abort();
         };
-    }, [studentId, tenantId, user]);
+    }, [studentId, tenantId, user, hasRequiredPermissions]);
 
     useEffect(() => {
         if (!isOpen) return;
@@ -109,11 +127,19 @@ const StudentFinancialLedgerDialog: React.FC<StudentFinancialLedgerDialogProps> 
 
     if (!isOpen || !studentId) return null;
 
-    const summary = history?.balanceSummary ?? initialSummary;
-    const student = history?.student ?? initialSummary?.student;
+    const effectiveIsLoading = hasRequiredPermissions ? isLoading : false;
+    const effectiveError = hasRequiredPermissions
+        ? error
+        : 'Forbidden: Viewing student financial records requires payments.read and students.read permissions.';
+    const summary =
+        hasRequiredPermissions && !effectiveError ? (history?.balanceSummary ?? initialSummary) : null;
+    const student =
+        hasRequiredPermissions && !effectiveError ? (history?.student ?? initialSummary?.student) : null;
     const studentName = formatStudentDisplayName(student, studentId);
-    const feeAssignments: FeeAssignment[] = history?.feeAssignments ?? [];
-    const payments: PaymentRecord[] = history?.payments ?? [];
+    const feeAssignments: FeeAssignment[] = hasRequiredPermissions
+        ? (history?.feeAssignments ?? [])
+        : [];
+    const payments: PaymentRecord[] = hasRequiredPermissions ? (history?.payments ?? []) : [];
 
     return (
         <>
@@ -169,9 +195,10 @@ const StudentFinancialLedgerDialog: React.FC<StudentFinancialLedgerDialogProps> 
                             </div>
                         </div>
                         <button
+                            ref={closeButtonRef}
                             type="button"
                             onClick={onClose}
-                            className="rounded-lg p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600 focus:outline-none"
+                            className="rounded-lg p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
                             aria-label="Close ledger modal"
                         >
                             <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -230,7 +257,7 @@ const StudentFinancialLedgerDialog: React.FC<StudentFinancialLedgerDialogProps> 
                     {/* Body Content */}
                     <div className="max-h-[75vh] overflow-y-auto p-6 space-y-6">
                         {/* Loading Spinner */}
-                        {isLoading && (
+                        {effectiveIsLoading && (
                             <div className="flex flex-col items-center justify-center py-12 text-center">
                                 <div className="h-8 w-8 animate-spin rounded-full border-4 border-indigo-600 border-t-transparent" />
                                 <p className="mt-3 text-xs font-medium text-gray-600">
@@ -240,7 +267,7 @@ const StudentFinancialLedgerDialog: React.FC<StudentFinancialLedgerDialogProps> 
                         )}
 
                         {/* Backend Unavailable Banner */}
-                        {isBackendUnavailable && !isLoading && (
+                        {isBackendUnavailable && !effectiveIsLoading && (
                             <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
                                 <div className="flex items-center gap-2 font-semibold">
                                     <svg className="h-4 w-4 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -255,14 +282,14 @@ const StudentFinancialLedgerDialog: React.FC<StudentFinancialLedgerDialogProps> 
                         )}
 
                         {/* Error Banner */}
-                        {error && !isLoading && (
+                        {effectiveError && !effectiveIsLoading && (
                             <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-xs text-red-700">
                                 <p className="font-semibold">Unable to load ledger</p>
-                                <p className="mt-0.5">{error}</p>
+                                <p className="mt-0.5">{effectiveError}</p>
                             </div>
                         )}
 
-                        {!isLoading && summary && (
+                        {!effectiveIsLoading && summary && (
                             <>
                                 {/* Section A: Financial Summary Cards */}
                                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">

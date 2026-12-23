@@ -2,6 +2,8 @@ import {
     validatePlatformPermissionArray,
     type PlatformPermissionKey,
 } from '../constants/permissions';
+import { isStudentAccountStatus } from '../modules/students/schemas/student-management-schema';
+import type { StudentAccountStatus } from '../modules/students/types/student-management.types';
 
 export type PlatformRole = 'PLATFORM_ADMIN';
 export type SchoolRole = 'SCHOOL_ADMIN' | 'TEACHER' | 'STUDENT' | 'SCHOOL_ACCOUNTANT';
@@ -34,6 +36,17 @@ export interface SchoolAuthenticatedUser extends BaseAuthenticatedUser {
     accountType: 'SCHOOL';
     tenantId: string;
     roles: SchoolRole[];
+    /**
+     * Authoritative student account status from `/auth/me` (Step 7.10).
+     * Optional/absent for non-STUDENT school users; for STUDENT sessions, missing
+     * values never default to `ACTIVE` and fail closed for protected portal features.
+     */
+    status?: StudentAccountStatus;
+    /**
+     * Optional authoritative school policy flag carried via `/auth/me` indicating
+     * whether `PENDING_ACTIVATION` / `PENDING_APPROVAL` students may access the restricted status view.
+     */
+    allowPendingStudentPortalAccess?: boolean;
 }
 
 export type AuthenticatedUser = PlatformAuthenticatedUser | SchoolAuthenticatedUser;
@@ -57,18 +70,20 @@ export function parseAuthenticatedUser(data: unknown): AuthenticatedUser {
         throw new Error('Authentication Error: User profile data is malformed (expected an object).');
     }
 
-    const {
-        id,
-        email,
-        firstName,
-        lastName,
-        accountType,
-        tenantId,
-        roles,
-        permissions,
-        isSuperAdmin,
-        restrictedPermissions,
-    } = data;
+        const {
+            id,
+            email,
+            firstName,
+            lastName,
+            accountType,
+            tenantId,
+            roles,
+            permissions,
+            isSuperAdmin,
+            restrictedPermissions,
+            status,
+            allowPendingStudentPortalAccess,
+        } = data;
 
     // 1. Validate identity fields (reject empty or whitespace-only strings)
     if (
@@ -167,6 +182,26 @@ export function parseAuthenticatedUser(data: unknown): AuthenticatedUser {
             throw new Error('Authentication Security Violation: School account contains unrecognized or cross-domain roles.');
         }
 
+        let validatedStatus: StudentAccountStatus | undefined;
+        if (status !== undefined) {
+            if (!isStudentAccountStatus(status)) {
+                throw new Error(
+                    'Authentication Security Violation: School account contains an invalid student account status.'
+                );
+            }
+            validatedStatus = status;
+        }
+
+        let validatedAllowPending: boolean | undefined;
+        if (allowPendingStudentPortalAccess !== undefined) {
+            if (typeof allowPendingStudentPortalAccess !== 'boolean') {
+                throw new Error(
+                    'Authentication Security Violation: Invalid allowPendingStudentPortalAccess policy flag.'
+                );
+            }
+            validatedAllowPending = allowPendingStudentPortalAccess;
+        }
+
         return {
             id,
             email,
@@ -176,6 +211,10 @@ export function parseAuthenticatedUser(data: unknown): AuthenticatedUser {
             tenantId: tenantId as string,
             roles: roles as SchoolRole[],
             permissions,
+            ...(validatedStatus !== undefined ? { status: validatedStatus } : {}),
+            ...(validatedAllowPending !== undefined
+                ? { allowPendingStudentPortalAccess: validatedAllowPending }
+                : {}),
         };
     }
 

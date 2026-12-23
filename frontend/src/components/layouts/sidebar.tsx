@@ -4,7 +4,10 @@ import { getNavigationItems } from '../../config/navigation';
 import type { NavItem } from '../../constants/navigation';
 import { useTenantContext } from '../../app/providers/TenantProvider';
 import { useTheme } from '../../app/providers/ThemeProvider';
+import { useAuth } from '../../hooks/useAuth';
 import { usePermissions } from '../../hooks/usePermissions';
+import { deriveVerifiedSchoolOwnerIdentity } from '../../utils/school-owner-scope';
+import { normalizeTenantId } from '../../utils/tenant-identity';
 
 interface SidebarProps {
     id: string;
@@ -55,6 +58,7 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ id, isOpen, isDesktop, onClose }) => {
+    const { user } = useAuth();
     const { classification, tenantId, hostname, schoolName, schoolLogoUrl } = useTenantContext();
     const { isSchoolThemeActive, schoolTheme } = useTheme();
     const { hasAnyRole, hasPermission, hasAnyPermission, hasAllPermissions } = usePermissions();
@@ -64,12 +68,20 @@ export const Sidebar: React.FC<SidebarProps> = ({ id, isOpen, isDesktop, onClose
 
     const isMobileOpen = !isDesktop && isOpen;
     const isMobileClosed = !isDesktop && !isOpen;
-    const isVerifiedSchoolPortal = classification === 'SCHOOL' && Boolean(tenantId);
+    const normalizedTenantId = normalizeTenantId(tenantId);
+    const hasVerifiedSchoolSession = useMemo(
+        () => deriveVerifiedSchoolOwnerIdentity(user, normalizedTenantId, classification) !== null,
+        [user, normalizedTenantId, classification]
+    );
+    const isVerifiedSchoolPortal =
+        classification === 'SCHOOL' &&
+        normalizedTenantId !== '' &&
+        (!user || hasVerifiedSchoolSession);
     const resolvedSchoolLogo = isVerifiedSchoolPortal
         ? schoolTheme.logoUrl || schoolLogoUrl
         : null;
     const schoolDisplayName = isVerifiedSchoolPortal
-        ? schoolTheme.schoolName || schoolName || hostname || 'Verified School'
+        ? schoolTheme.schoolName || (schoolName?.trim() || null) || hostname || 'Verified School'
         : null;
     const showSchoolLogo = Boolean(
         resolvedSchoolLogo && failedLogoUrl !== resolvedSchoolLogo
@@ -147,15 +159,37 @@ export const Sidebar: React.FC<SidebarProps> = ({ id, isOpen, isDesktop, onClose
 
     const navItems = getNavigationItems(classification);
 
+    // Navigation and permission state belong strictly to the verified authenticated
+    // tenant session computed above, so logged-out sessions, tenant switches, and
+    // cross-tenant conflicts cannot expose stale navigation or permissions.
+    const isNonActiveStudentSession =
+        hasVerifiedSchoolSession &&
+        user?.accountType === 'SCHOOL' &&
+        user.roles.includes('STUDENT') &&
+        user.status !== 'ACTIVE';
+
     const filteredNavItems = useMemo(
-        () =>
-            navItems.filter((item) => {
+        () => {
+            if (classification === 'SCHOOL' && !hasVerifiedSchoolSession) {
+                return [];
+            }
+
+            return navItems.filter((item) => {
                 let hasRequiredRole = true;
                 let hasRequiredPermission = true;
 
                 // Check role requirements
                 if (item.roles && item.roles.length > 0) {
                     hasRequiredRole = hasAnyRole(item.roles);
+                }
+
+                // Restrict non-ACTIVE student workspace sublinks to the `/student` status route only.
+                if (
+                    isNonActiveStudentSession &&
+                    item.path.startsWith('/student/') &&
+                    item.roles?.includes('STUDENT')
+                ) {
+                    return false;
                 }
 
                 // Check permission requirements
@@ -169,8 +203,18 @@ export const Sidebar: React.FC<SidebarProps> = ({ id, isOpen, isDesktop, onClose
 
                 // Both conditions must pass if both are defined
                 return hasRequiredRole && hasRequiredPermission;
-            }),
-        [navItems, hasAnyRole, hasPermission, hasAnyPermission, hasAllPermissions]
+            });
+        },
+        [
+            navItems,
+            classification,
+            hasVerifiedSchoolSession,
+            isNonActiveStudentSession,
+            hasAnyRole,
+            hasPermission,
+            hasAnyPermission,
+            hasAllPermissions,
+        ]
     );
 
     const navGroups = useMemo(() => groupNavItemsBySection(filteredNavItems), [filteredNavItems]);

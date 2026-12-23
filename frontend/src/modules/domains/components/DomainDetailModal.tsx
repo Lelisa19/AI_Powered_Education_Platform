@@ -1,4 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { PLATFORM_PERMISSIONS } from '../../../constants/permissions';
+import {
+    isPlatformRequestCancellation,
+    shouldCommitScopedPlatformResponse,
+    usePlatformOwnerKey,
+    type PlatformOwnerScopeOptions,
+} from '../../platform-admin/utils/platform-owner-scope';
 import { useAvailableTenants } from '../hooks/useAvailableTenants';
 import {
     assignDomainToTenant,
@@ -23,14 +30,26 @@ interface DomainDetailModalProps {
     onDomainUpdated: (domain: ManagedDomain, notice?: string) => void;
 }
 
+const DOMAIN_DETAIL_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'domain-detail-modal',
+    requiredPermissions: [
+        PLATFORM_PERMISSIONS.DOMAINS_MANAGE,
+        PLATFORM_PERMISSIONS.TENANTS_MANAGE,
+    ],
+    requirement: 'any',
+};
+
 export const DomainDetailModal: React.FC<DomainDetailModalProps> = ({
     domain,
     canManageDomains,
     onClose,
     onDomainUpdated,
 }) => {
+    const ownerKey = usePlatformOwnerKey(DOMAIN_DETAIL_OWNER_SCOPE);
+
     const [detail, setDetail] = useState<ManagedDomain>(domain);
-    const [isLoadingDetail, setIsLoadingDetail] = useState(true);
+    const [settledFetchKey, setSettledFetchKey] = useState<string | null>(null);
+    const [isRefreshing, setIsRefreshing] = useState(false);
     const [detailError, setDetailError] = useState('');
 
     const [verificationNotice, setVerificationNotice] = useState('');
@@ -57,40 +76,40 @@ export const DomainDetailModal: React.FC<DomainDetailModalProps> = ({
         reloadTenants,
     } = useAvailableTenants(canManageDomains);
 
+    const isMountedRef = useRef(true);
+    const activeOwnerRef = useRef<string | null>(ownerKey);
+    const detailVersionRef = useRef(0);
+    const refreshControllerRef = useRef<AbortController | null>(null);
     const isBusyRef = useRef(false);
     const closeButtonRef = useRef<HTMLButtonElement>(null);
 
     const isBusy = isVerifying || isAssigning || isUpdatingStatus;
+    const targetInitialKey = ownerKey ? `${ownerKey}::${domain.id}` : null;
+    const isLoadingDetail =
+        isRefreshing ||
+        (Boolean(targetInitialKey) && settledFetchKey !== targetInitialKey);
 
     useEffect(() => {
-        let isActive = true;
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
 
-        getDomainById(domain.id)
-            .then((response) => {
-                if (!isActive) return;
-                setDetail(response.domain);
-                setSelectedTenantId(response.domain.tenantId);
-                setSelectedPrimary(response.domain.isPrimary);
-                if (isProposedDomainOperationalStatus(response.domain.status)) {
-                    setSelectedOperationalStatus(response.domain.status);
-                }
-            })
-            .catch((error: unknown) => {
-                if (!isActive) return;
-                setDetailError(
-                    isDomainBackendUnavailableError(error)
-                        ? 'Domain detail endpoint is unavailable or pending backend implementation.'
-                        : error instanceof Error && error.message
-                          ? error.message
-                          : 'Unable to load latest domain details.'
-                );
-            })
-            .finally(() => {
-                if (isActive) {
-                    setIsLoadingDetail(false);
-                }
-            });
+    useEffect(() => {
+        activeOwnerRef.current = ownerKey;
+        const leavingOwnerKey = ownerKey;
+        return () => {
+            if (activeOwnerRef.current === leavingOwnerKey) {
+                activeOwnerRef.current = null;
+            }
+            detailVersionRef.current += 1;
+            refreshControllerRef.current?.abort();
+            refreshControllerRef.current = null;
+        };
+    }, [ownerKey]);
 
+    useEffect(() => {
         const frameId = requestAnimationFrame(() => {
             closeButtonRef.current?.focus();
         });
@@ -104,25 +123,156 @@ export const DomainDetailModal: React.FC<DomainDetailModalProps> = ({
 
         document.addEventListener('keydown', handleKeyDown);
         return () => {
-            isActive = false;
             cancelAnimationFrame(frameId);
             document.removeEventListener('keydown', handleKeyDown);
         };
-    }, [domain.id, onClose]);
+    }, [onClose]);
+
+    useEffect(() => {
+        if (!targetInitialKey || !ownerKey) return;
+
+        let isActive = true;
+        const controller = new AbortController();
+        const capturedOwnerKey = ownerKey;
+        const capturedFetchKey = targetInitialKey;
+        const currentVersion = ++detailVersionRef.current;
+
+        getDomainById(domain.id, controller.signal)
+            .then((response) => {
+                if (
+                    !isActive ||
+                    !isMountedRef.current ||
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        detailVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setDetail(response.domain);
+                setSelectedTenantId(response.domain.tenantId);
+                setSelectedPrimary(response.domain.isPrimary);
+                if (isProposedDomainOperationalStatus(response.domain.status)) {
+                    setSelectedOperationalStatus(response.domain.status);
+                }
+                setDetailError('');
+                setSettledFetchKey(capturedFetchKey);
+            })
+            .catch((error: unknown) => {
+                if (isPlatformRequestCancellation(error, controller.signal)) {
+                    if (
+                        isActive &&
+                        isMountedRef.current &&
+                        !controller.signal.aborted &&
+                        shouldCommitScopedPlatformResponse(
+                            activeOwnerRef.current,
+                            capturedOwnerKey,
+                            detailVersionRef.current,
+                            currentVersion,
+                            false
+                        )
+                    ) {
+                        setSettledFetchKey(capturedFetchKey);
+                    }
+                    return;
+                }
+                if (
+                    !isActive ||
+                    !isMountedRef.current ||
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        detailVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setDetailError(
+                    isDomainBackendUnavailableError(error)
+                        ? 'Domain status endpoint is unavailable or pending backend implementation.'
+                        : error instanceof Error && error.message
+                          ? error.message
+                          : 'Unable to load latest domain details.'
+                );
+                setSettledFetchKey(capturedFetchKey);
+            });
+
+        return () => {
+            isActive = false;
+            detailVersionRef.current += 1;
+            controller.abort();
+            refreshControllerRef.current?.abort();
+            refreshControllerRef.current = null;
+        };
+    }, [domain.id, ownerKey, targetInitialKey]);
 
     const handleRefreshStatus = async () => {
-        if (isBusyRef.current || isBusy) return;
+        const capturedOwnerKey = ownerKey;
+        if (
+            !capturedOwnerKey ||
+            activeOwnerRef.current !== capturedOwnerKey ||
+            isBusyRef.current ||
+            isBusy
+        ) {
+            return;
+        }
+
+        refreshControllerRef.current?.abort();
+        const controller = new AbortController();
+        refreshControllerRef.current = controller;
+        const currentVersion = ++detailVersionRef.current;
+
         isBusyRef.current = true;
-        setIsLoadingDetail(true);
+        setIsRefreshing(true);
         setDetailError('');
         setVerificationError('');
         setVerificationNotice('');
 
         try {
-            const response = await getDomainById(detail.id);
+            const response = await getDomainById(detail.id, controller.signal);
+            if (
+                !isMountedRef.current ||
+                !shouldCommitScopedPlatformResponse(
+                    activeOwnerRef.current,
+                    capturedOwnerKey,
+                    detailVersionRef.current,
+                    currentVersion,
+                    controller.signal.aborted
+                )
+            ) {
+                return;
+            }
             setDetail(response.domain);
+            setSelectedTenantId(response.domain.tenantId);
+            setSelectedPrimary(response.domain.isPrimary);
+            if (isProposedDomainOperationalStatus(response.domain.status)) {
+                setSelectedOperationalStatus(response.domain.status);
+            }
+            if (targetInitialKey) {
+                setSettledFetchKey(targetInitialKey);
+            }
             onDomainUpdated(response.domain);
         } catch (error: unknown) {
+            if (isPlatformRequestCancellation(error, controller.signal)) {
+                return;
+            }
+            if (
+                !isMountedRef.current ||
+                !shouldCommitScopedPlatformResponse(
+                    activeOwnerRef.current,
+                    capturedOwnerKey,
+                    detailVersionRef.current,
+                    currentVersion,
+                    controller.signal.aborted
+                )
+            ) {
+                return;
+            }
             setDetailError(
                 isDomainBackendUnavailableError(error)
                     ? 'Domain status refresh failed because the backend endpoint is unavailable.'
@@ -131,8 +281,16 @@ export const DomainDetailModal: React.FC<DomainDetailModalProps> = ({
                       : 'Unable to refresh domain status.'
             );
         } finally {
-            isBusyRef.current = false;
-            setIsLoadingDetail(false);
+            if (refreshControllerRef.current === controller) {
+                refreshControllerRef.current = null;
+                isBusyRef.current = false;
+                if (isMountedRef.current) {
+                    setIsRefreshing(false);
+                }
+            } else if (isMountedRef.current && detailVersionRef.current === currentVersion) {
+                isBusyRef.current = false;
+                setIsRefreshing(false);
+            }
         }
     };
 

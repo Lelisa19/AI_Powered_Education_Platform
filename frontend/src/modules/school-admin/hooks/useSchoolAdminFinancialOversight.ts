@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTenantContext } from '../../../app/providers/TenantProvider';
 import { PERMISSIONS } from '../../../constants/permissions';
 import { useAuth } from '../../../hooks/useAuth';
@@ -16,6 +16,11 @@ import type {
     PaymentRecord,
     PaymentStatus,
 } from '../../accountants/types/accountant.types';
+import {
+    deriveFinanceOwnerKey,
+    deriveSchoolFinanceIdentity,
+    shouldCommitScopedFinanceResponse,
+} from '../../accountants/utils/finance-owner-scope';
 import type { PaginationMeta } from '../../../types/api.types';
 
 export interface FinancialOversightQuery {
@@ -66,6 +71,28 @@ const DEFAULT_QUERY: FinancialOversightQuery = {
     paymentMethod: 'ALL',
 };
 
+interface ScopedOversightSummaryState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    summary: FinancialReportSummary | null;
+    error: string | null;
+    isBackendUnavailable: boolean;
+}
+
+interface ScopedOversightPaymentsState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    payments: PaymentRecord[];
+    pagination: PaginationMeta | null;
+    error: string | null;
+    isBackendUnavailable: boolean;
+}
+
+interface ScopedOversightQueryState {
+    ownerKey: string | null;
+    value: FinancialOversightQuery;
+}
+
 export function useSchoolAdminFinancialOversight(): SchoolAdminFinancialOversightState {
     const { user } = useAuth();
     const { tenantId, classification } = useTenantContext();
@@ -74,135 +101,262 @@ export function useSchoolAdminFinancialOversight(): SchoolAdminFinancialOversigh
     const canReadReports = hasPermission(PERMISSIONS.REPORTS.READ);
     const canReadPayments = hasPermission(PERMISSIONS.PAYMENTS.READ);
 
-    const isSchoolSession =
-        user?.accountType === 'SCHOOL' &&
-        classification === 'SCHOOL' &&
-        Boolean(tenantId) &&
-        user.tenantId === tenantId;
+    const identity = useMemo(
+        () => deriveSchoolFinanceIdentity(user, tenantId, classification),
+        [classification, tenantId, user]
+    );
+    const isSchoolSession = Boolean(identity);
+
+    const summaryOwnerKey = deriveFinanceOwnerKey(
+        identity,
+        canReadReports,
+        PERMISSIONS.REPORTS.READ
+    );
+    const paymentsOwnerKey = deriveFinanceOwnerKey(
+        identity,
+        canReadPayments,
+        PERMISSIONS.PAYMENTS.READ
+    );
 
     // Financial Report Summary State
-    const [summary, setSummary] = useState<FinancialReportSummary | null>(null);
-    const [summaryError, setSummaryError] = useState<string | null>(null);
-    const [isSummaryBackendUnavailable, setIsSummaryBackendUnavailable] = useState(false);
-    const [settledSummaryKey, setSettledSummaryKey] = useState<string | null>(null);
+    const [summaryState, setSummaryState] = useState<ScopedOversightSummaryState>({
+        ownerKey: null,
+        requestKey: null,
+        summary: null,
+        error: null,
+        isBackendUnavailable: false,
+    });
 
     // Payment List State
-    const [query, setQuery] = useState<FinancialOversightQuery>(DEFAULT_QUERY);
-    const [payments, setPayments] = useState<PaymentRecord[]>([]);
-    const [pagination, setPagination] = useState<PaginationMeta | null>(null);
-    const [paymentsError, setPaymentsError] = useState<string | null>(null);
-    const [isPaymentsBackendUnavailable, setIsPaymentsBackendUnavailable] = useState(false);
-    const [settledPaymentsKey, setSettledPaymentsKey] = useState<string | null>(null);
+    const [queryState, setQueryState] = useState<ScopedOversightQueryState>({
+        ownerKey: null,
+        value: DEFAULT_QUERY,
+    });
+    const [paymentsState, setPaymentsState] = useState<ScopedOversightPaymentsState>({
+        ownerKey: null,
+        requestKey: null,
+        payments: [],
+        pagination: null,
+        error: null,
+        isBackendUnavailable: false,
+    });
 
-    // Refresh Counter and Version Reference
+    // Refresh Counter and Independent Stream Version References
     const [reloadCounter, setReloadCounter] = useState(0);
-    const requestVersionRef = useRef(0);
+    const activeSummaryOwnerRef = useRef<string | null>(summaryOwnerKey);
+    const activePaymentsOwnerRef = useRef<string | null>(paymentsOwnerKey);
+    const summaryVersionRef = useRef(0);
+    const paymentsVersionRef = useRef(0);
 
-    const currentSummaryKey =
-        isSchoolSession && canReadReports ? `summary:${reloadCounter}` : 'summary:disabled';
-    const isSummaryLoading =
-        isSchoolSession && canReadReports && settledSummaryKey !== currentSummaryKey;
+    const query =
+        paymentsOwnerKey && queryState.ownerKey === paymentsOwnerKey
+            ? queryState.value
+            : DEFAULT_QUERY;
 
-    const currentPaymentsKey =
-        isSchoolSession && canReadPayments
-            ? `payments:${reloadCounter}:${query.page}:${query.limit}:${query.search}:${query.status}:${query.paymentMethod}`
-            : 'payments:disabled';
-    const isPaymentsLoading =
-        isSchoolSession && canReadPayments && settledPaymentsKey !== currentPaymentsKey;
+    const summaryRequestKey = summaryOwnerKey ? `${summaryOwnerKey}|${reloadCounter}` : null;
+    const isSummaryLoading = Boolean(
+        summaryRequestKey && summaryState.requestKey !== summaryRequestKey
+    );
+
+    const paymentsRequestKey = paymentsOwnerKey
+        ? `${paymentsOwnerKey}|${reloadCounter}|${query.page}|${query.limit}|${query.search}|${query.status}|${query.paymentMethod}`
+        : null;
+    const isPaymentsLoading = Boolean(
+        paymentsRequestKey && paymentsState.requestKey !== paymentsRequestKey
+    );
 
     const reload = useCallback(() => {
         setReloadCounter((prev) => prev + 1);
     }, []);
 
-    const setPage = useCallback((nextPage: number) => {
-        setQuery((prev) => ({
-            ...prev,
-            page: Math.max(1, nextPage),
-        }));
-    }, []);
+    const setQuery = useCallback<React.Dispatch<React.SetStateAction<FinancialOversightQuery>>>(
+        (nextAction) => {
+            if (!paymentsOwnerKey) return;
+            setQueryState((prev) => {
+                const base =
+                    prev.ownerKey === paymentsOwnerKey ? prev.value : DEFAULT_QUERY;
+                const nextValue =
+                    typeof nextAction === 'function' ? nextAction(base) : nextAction;
+                return {
+                    ownerKey: paymentsOwnerKey,
+                    value: nextValue,
+                };
+            });
+        },
+        [paymentsOwnerKey]
+    );
 
-    const setSearch = useCallback((search: string) => {
-        setQuery((prev) => ({
-            ...prev,
-            search,
-            page: 1,
-        }));
-    }, []);
+    const setPage = useCallback(
+        (nextPage: number) => {
+            if (!paymentsOwnerKey) return;
+            setQueryState((prev) => {
+                const base =
+                    prev.ownerKey === paymentsOwnerKey ? prev.value : DEFAULT_QUERY;
+                return {
+                    ownerKey: paymentsOwnerKey,
+                    value: {
+                        ...base,
+                        page: Math.max(1, nextPage),
+                    },
+                };
+            });
+        },
+        [paymentsOwnerKey]
+    );
 
-    const setStatusFilter = useCallback((status: PaymentStatus | 'ALL') => {
-        setQuery((prev) => ({
-            ...prev,
-            status,
-            page: 1,
-        }));
-    }, []);
+    const setSearch = useCallback(
+        (search: string) => {
+            if (!paymentsOwnerKey) return;
+            setQueryState((prev) => {
+                const base =
+                    prev.ownerKey === paymentsOwnerKey ? prev.value : DEFAULT_QUERY;
+                return {
+                    ownerKey: paymentsOwnerKey,
+                    value: {
+                        ...base,
+                        search,
+                        page: 1,
+                    },
+                };
+            });
+        },
+        [paymentsOwnerKey]
+    );
 
-    const setPaymentMethodFilter = useCallback((paymentMethod: PaymentMethod | 'ALL') => {
-        setQuery((prev) => ({
-            ...prev,
-            paymentMethod,
-            page: 1,
-        }));
-    }, []);
+    const setStatusFilter = useCallback(
+        (status: PaymentStatus | 'ALL') => {
+            if (!paymentsOwnerKey) return;
+            setQueryState((prev) => {
+                const base =
+                    prev.ownerKey === paymentsOwnerKey ? prev.value : DEFAULT_QUERY;
+                return {
+                    ownerKey: paymentsOwnerKey,
+                    value: {
+                        ...base,
+                        status,
+                        page: 1,
+                    },
+                };
+            });
+        },
+        [paymentsOwnerKey]
+    );
+
+    const setPaymentMethodFilter = useCallback(
+        (paymentMethod: PaymentMethod | 'ALL') => {
+            if (!paymentsOwnerKey) return;
+            setQueryState((prev) => {
+                const base =
+                    prev.ownerKey === paymentsOwnerKey ? prev.value : DEFAULT_QUERY;
+                return {
+                    ownerKey: paymentsOwnerKey,
+                    value: {
+                        ...base,
+                        paymentMethod,
+                        page: 1,
+                    },
+                };
+            });
+        },
+        [paymentsOwnerKey]
+    );
 
     const resetFilters = useCallback(() => {
-        setQuery(DEFAULT_QUERY);
-    }, []);
+        if (!paymentsOwnerKey) return;
+        setQueryState({
+            ownerKey: paymentsOwnerKey,
+            value: DEFAULT_QUERY,
+        });
+    }, [paymentsOwnerKey]);
+
+    useEffect(() => {
+        activeSummaryOwnerRef.current = summaryOwnerKey;
+        return () => {
+            summaryVersionRef.current += 1;
+        };
+    }, [summaryOwnerKey]);
+
+    useEffect(() => {
+        activePaymentsOwnerRef.current = paymentsOwnerKey;
+        return () => {
+            paymentsVersionRef.current += 1;
+        };
+    }, [paymentsOwnerKey]);
 
     // Fetch Financial Summary
     useEffect(() => {
-        if (!isSchoolSession || !canReadReports) {
+        const currentVersion = ++summaryVersionRef.current;
+        if (!identity || !user || !summaryOwnerKey || !summaryRequestKey) {
             return;
         }
 
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = summaryOwnerKey;
         const abortController = new AbortController();
-        const cycleKey = `summary:${reloadCounter}`;
 
-        getFinancialReportSummary(tenantId, user, abortController.signal)
+        getFinancialReportSummary(identity.tenantId, user, abortController.signal)
             .then((data) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setSummary(data);
-                setSummaryError(null);
-                setIsSummaryBackendUnavailable(false);
-                setSettledSummaryKey(cycleKey);
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeSummaryOwnerRef.current,
+                        capturedOwner,
+                        summaryVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setSummaryState({
+                    ownerKey: capturedOwner,
+                    requestKey: summaryRequestKey,
+                    summary: data,
+                    error: null,
+                    isBackendUnavailable: false,
+                });
             })
             .catch((error: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
                 if (error instanceof ApiError && error.isCancellation) return;
-
-                setSummary(null);
-                if (isFinanceBackendUnavailableError(error)) {
-                    setIsSummaryBackendUnavailable(true);
-                    setSummaryError(
-                        'Financial summary endpoint (/finance/reports/summary) is pending backend implementation.'
-                    );
-                } else {
-                    setIsSummaryBackendUnavailable(false);
-                    setSummaryError(
-                        formatFinanceOperationError(
-                            error,
-                            'Unable to load school financial overview metrics.'
-                        )
-                    );
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeSummaryOwnerRef.current,
+                        capturedOwner,
+                        summaryVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
                 }
-                setSettledSummaryKey(cycleKey);
+
+                const backendUnavailable = isFinanceBackendUnavailableError(error);
+                setSummaryState({
+                    ownerKey: capturedOwner,
+                    requestKey: summaryRequestKey,
+                    summary: null,
+                    isBackendUnavailable: backendUnavailable,
+                    error: backendUnavailable
+                        ? 'Financial summary endpoint (/finance/reports/summary) is pending backend implementation.'
+                        : formatFinanceOperationError(
+                              error,
+                              'Unable to load school financial overview metrics.'
+                          ),
+                });
             });
 
         return () => {
             abortController.abort();
         };
-    }, [isSchoolSession, canReadReports, tenantId, user, reloadCounter]);
+    }, [identity, user, summaryOwnerKey, summaryRequestKey]);
 
     // Fetch Payment History List
     useEffect(() => {
-        if (!isSchoolSession || !canReadPayments) {
+        const currentVersion = ++paymentsVersionRef.current;
+        if (!identity || !user || !paymentsOwnerKey || !paymentsRequestKey) {
             return;
         }
 
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = paymentsOwnerKey;
         const abortController = new AbortController();
-        const cycleKey = `payments:${reloadCounter}:${query.page}:${query.limit}:${query.search}:${query.status}:${query.paymentMethod}`;
 
         listPayments(
             {
@@ -212,50 +366,69 @@ export function useSchoolAdminFinancialOversight(): SchoolAdminFinancialOversigh
                 status: query.status,
                 paymentMethod: query.paymentMethod,
             },
-            tenantId,
+            identity.tenantId,
             user,
             abortController.signal
         )
             .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setPayments(response.items);
-                setPagination(response.pagination ?? null);
-                setPaymentsError(null);
-                setIsPaymentsBackendUnavailable(false);
-                setSettledPaymentsKey(cycleKey);
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activePaymentsOwnerRef.current,
+                        capturedOwner,
+                        paymentsVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setPaymentsState({
+                    ownerKey: capturedOwner,
+                    requestKey: paymentsRequestKey,
+                    payments: response.items,
+                    pagination: response.pagination ?? null,
+                    error: null,
+                    isBackendUnavailable: false,
+                });
             })
             .catch((error: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
                 if (error instanceof ApiError && error.isCancellation) return;
-
-                setPayments([]);
-                setPagination(null);
-                if (isFinanceBackendUnavailableError(error)) {
-                    setIsPaymentsBackendUnavailable(true);
-                    setPaymentsError(
-                        'Payment history endpoint (/finance/payments) is pending backend implementation.'
-                    );
-                } else {
-                    setIsPaymentsBackendUnavailable(false);
-                    setPaymentsError(
-                        formatFinanceOperationError(
-                            error,
-                            'Unable to load payment transaction history.'
-                        )
-                    );
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activePaymentsOwnerRef.current,
+                        capturedOwner,
+                        paymentsVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
                 }
-                setSettledPaymentsKey(cycleKey);
+
+                const backendUnavailable = isFinanceBackendUnavailableError(error);
+                setPaymentsState({
+                    ownerKey: capturedOwner,
+                    requestKey: paymentsRequestKey,
+                    payments: [],
+                    pagination: null,
+                    isBackendUnavailable: backendUnavailable,
+                    error: backendUnavailable
+                        ? 'Payment history endpoint (/finance/payments) is pending backend implementation.'
+                        : formatFinanceOperationError(
+                              error,
+                              'Unable to load payment transaction history.'
+                          ),
+                });
             });
 
         return () => {
             abortController.abort();
         };
     }, [
-        isSchoolSession,
-        canReadPayments,
-        tenantId,
+        identity,
         user,
-        reloadCounter,
+        paymentsOwnerKey,
+        paymentsRequestKey,
         query.page,
         query.limit,
         query.search,
@@ -263,16 +436,25 @@ export function useSchoolAdminFinancialOversight(): SchoolAdminFinancialOversigh
         query.paymentMethod,
     ]);
 
+    const isSummaryOwned =
+        Boolean(summaryOwnerKey) && summaryState.ownerKey === summaryOwnerKey;
+    const isPaymentsOwned =
+        Boolean(paymentsOwnerKey) && paymentsState.ownerKey === paymentsOwnerKey;
+
     return {
-        summary: canReadReports ? summary : null,
+        summary: isSummaryOwned ? summaryState.summary : null,
         isSummaryLoading,
-        summaryError: canReadReports ? summaryError : null,
-        isSummaryBackendUnavailable: canReadReports ? isSummaryBackendUnavailable : false,
-        payments: canReadPayments ? payments : [],
-        pagination: canReadPayments ? pagination : null,
+        summaryError: isSummaryOwned ? summaryState.error : null,
+        isSummaryBackendUnavailable: isSummaryOwned
+            ? summaryState.isBackendUnavailable
+            : false,
+        payments: isPaymentsOwned ? paymentsState.payments : [],
+        pagination: isPaymentsOwned ? paymentsState.pagination : null,
         isPaymentsLoading,
-        paymentsError: canReadPayments ? paymentsError : null,
-        isPaymentsBackendUnavailable: canReadPayments ? isPaymentsBackendUnavailable : false,
+        paymentsError: isPaymentsOwned ? paymentsState.error : null,
+        isPaymentsBackendUnavailable: isPaymentsOwned
+            ? paymentsState.isBackendUnavailable
+            : false,
         query,
         setQuery,
         setPage,

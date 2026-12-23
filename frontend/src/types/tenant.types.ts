@@ -18,4 +18,10 @@ export interface TenantContextState {
     schoolBranding: SchoolBranding | null;
     isResolving: boolean;
     allowsPublicRegistration: boolean; // NEW: Strict boolean flag
+    /**
+     * Authoritative school policy governing whether pending students
+     * (`PENDING_ACTIVATION` / `PENDING_APPROVAL`) may view a restricted account-status portal.
+     * Always fails closed (`false`) unless explicitly enabled by verified backend configuration.
+     */
+    allowPendingStudentPortalAccess: boolean;
 }

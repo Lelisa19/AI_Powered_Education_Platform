@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTenantContext } from '../../../app/providers/TenantProvider';
 import { PERMISSIONS } from '../../../constants/permissions';
 import { useAuth } from '../../../hooks/useAuth';
@@ -17,6 +17,11 @@ import type {
     PaymentStatus,
     PaymentVerificationResponse,
 } from '../types/accountant.types';
+import {
+    deriveFinanceOwnerKey,
+    deriveSchoolFinanceIdentity,
+    shouldCommitScopedFinanceResponse,
+} from '../utils/finance-owner-scope';
 
 export interface PaymentQueueFilterState {
     page: number;
@@ -38,6 +43,7 @@ export interface UsePaymentVerificationQueueResult {
 
     // Filter Controls
     filters: PaymentQueueFilterState;
+    dateRangeError: string | null;
     setPage: (page: number) => void;
     setSearch: (search: string) => void;
     setStatusFilter: (status: PaymentStatus | 'ALL') => void;
@@ -73,6 +79,28 @@ export const DEFAULT_QUEUE_FILTERS: PaymentQueueFilterState = {
     endDate: '',
 };
 
+interface VerificationQueueState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    payments: PaymentRecord[];
+    pagination: PaginationMeta | null;
+    error: string | null;
+    isBackendUnavailable: boolean;
+}
+
+interface ScopedQueueFilterState {
+    ownerKey: string | null;
+    filters: PaymentQueueFilterState;
+    dateRangeError: string | null;
+}
+
+interface ScopedDecisionState {
+    identityKey: string | null;
+    decisionType: 'APPROVE' | 'REJECT' | null;
+    isSubmitting: boolean;
+    error: string | null;
+}
+
 export function usePaymentVerificationQueue(
     initialStatus: PaymentStatus | 'ALL' = 'ALL'
 ): UsePaymentVerificationQueueResult {
@@ -84,93 +112,208 @@ export function usePaymentVerificationQueue(
     const canVerifyPayments = hasPermission(PERMISSIONS.PAYMENTS.VERIFY);
     const canRejectPayments = hasPermission(PERMISSIONS.PAYMENTS.REJECT);
 
-    const isSchoolSession =
-        user?.accountType === 'SCHOOL' &&
-        classification === 'SCHOOL' &&
-        Boolean(tenantId) &&
-        user.tenantId === tenantId;
+    const identity = useMemo(
+        () => deriveSchoolFinanceIdentity(user, tenantId, classification),
+        [classification, tenantId, user]
+    );
+    const readOwnerKey = deriveFinanceOwnerKey(
+        identity,
+        canReadPayments,
+        PERMISSIONS.PAYMENTS.READ
+    );
+    const activeIdentityKey = identity?.identityKey ?? null;
 
-    const [filters, setFilters] = useState<PaymentQueueFilterState>({
-        ...DEFAULT_QUEUE_FILTERS,
-        status: initialStatus,
+    const defaultFilters = useMemo<PaymentQueueFilterState>(
+        () => ({
+            ...DEFAULT_QUEUE_FILTERS,
+            status: initialStatus,
+        }),
+        [initialStatus]
+    );
+
+    const [filterState, setFilterState] = useState<ScopedQueueFilterState>({
+        ownerKey: null,
+        filters: defaultFilters,
+        dateRangeError: null,
+    });
+    const [queueState, setQueueState] = useState<VerificationQueueState>({
+        ownerKey: null,
+        requestKey: null,
+        payments: [],
+        pagination: null,
+        error: null,
+        isBackendUnavailable: false,
+    });
+    const [decisionState, setDecisionState] = useState<ScopedDecisionState>({
+        identityKey: null,
+        decisionType: null,
+        isSubmitting: false,
+        error: null,
     });
 
-    const [payments, setPayments] = useState<PaymentRecord[]>([]);
-    const [pagination, setPagination] = useState<PaginationMeta | null>(null);
-    const [error, setError] = useState<string | null>(null);
-    const [isBackendUnavailable, setIsBackendUnavailable] = useState(false);
-    const [settledKey, setSettledKey] = useState<string | null>(null);
-
     const [reloadCounter, setReloadCounter] = useState(0);
+    const activeReadOwnerRef = useRef<string | null>(readOwnerKey);
+    const activeIdentityRef = useRef<string | null>(activeIdentityKey);
     const requestVersionRef = useRef(0);
+    const inFlightDecisionIdentityRef = useRef<string | null>(null);
 
-    const [isSubmittingDecision, setIsSubmittingDecision] = useState(false);
-    const [decisionError, setDecisionError] = useState<string | null>(null);
+    const isFilterOwned = Boolean(readOwnerKey) && filterState.ownerKey === readOwnerKey;
+    const filters = isFilterOwned ? filterState.filters : defaultFilters;
+    const dateRangeError = isFilterOwned ? filterState.dateRangeError : null;
 
-    const currentKey =
-        isSchoolSession && canReadPayments
-            ? `queue:${reloadCounter}:${filters.page}:${filters.limit}:${filters.search}:${filters.status}:${filters.paymentMethod}:${filters.startDate}:${filters.endDate}`
-            : 'queue:disabled';
+    const requestKey = readOwnerKey
+        ? `${readOwnerKey}|${reloadCounter}|${filters.page}|${filters.limit}|${filters.search}|${filters.status}|${filters.paymentMethod}|${filters.startDate}|${filters.endDate}`
+        : null;
 
-    const isLoading = isSchoolSession && canReadPayments && settledKey !== currentKey;
+    const isLoading = Boolean(requestKey && queueState.requestKey !== requestKey);
 
     const reload = useCallback(() => {
         setReloadCounter((prev) => prev + 1);
     }, []);
 
-    const setPage = useCallback((page: number) => {
-        setFilters((prev) => ({
-            ...prev,
-            page: Math.max(1, page),
-        }));
-    }, []);
+    const setPage = useCallback(
+        (page: number) => {
+            if (!readOwnerKey) return;
+            setFilterState((prev) => {
+                const base = prev.ownerKey === readOwnerKey ? prev.filters : defaultFilters;
+                return {
+                    ownerKey: readOwnerKey,
+                    filters: {
+                        ...base,
+                        page: Math.max(1, page),
+                    },
+                    dateRangeError:
+                        prev.ownerKey === readOwnerKey ? prev.dateRangeError : null,
+                };
+            });
+        },
+        [readOwnerKey, defaultFilters]
+    );
 
-    const setSearch = useCallback((search: string) => {
-        setFilters((prev) => ({
-            ...prev,
-            search,
-            page: 1,
-        }));
-    }, []);
+    const setSearch = useCallback(
+        (search: string) => {
+            if (!readOwnerKey) return;
+            setFilterState((prev) => {
+                const base = prev.ownerKey === readOwnerKey ? prev.filters : defaultFilters;
+                return {
+                    ownerKey: readOwnerKey,
+                    filters: {
+                        ...base,
+                        search,
+                        page: 1,
+                    },
+                    dateRangeError:
+                        prev.ownerKey === readOwnerKey ? prev.dateRangeError : null,
+                };
+            });
+        },
+        [readOwnerKey, defaultFilters]
+    );
 
-    const setStatusFilter = useCallback((status: PaymentStatus | 'ALL') => {
-        setFilters((prev) => ({
-            ...prev,
-            status,
-            page: 1,
-        }));
-    }, []);
+    const setStatusFilter = useCallback(
+        (status: PaymentStatus | 'ALL') => {
+            if (!readOwnerKey) return;
+            setFilterState((prev) => {
+                const base = prev.ownerKey === readOwnerKey ? prev.filters : defaultFilters;
+                return {
+                    ownerKey: readOwnerKey,
+                    filters: {
+                        ...base,
+                        status,
+                        page: 1,
+                    },
+                    dateRangeError:
+                        prev.ownerKey === readOwnerKey ? prev.dateRangeError : null,
+                };
+            });
+        },
+        [readOwnerKey, defaultFilters]
+    );
 
-    const setPaymentMethodFilter = useCallback((paymentMethod: PaymentMethod | 'ALL') => {
-        setFilters((prev) => ({
-            ...prev,
-            paymentMethod,
-            page: 1,
-        }));
-    }, []);
+    const setPaymentMethodFilter = useCallback(
+        (paymentMethod: PaymentMethod | 'ALL') => {
+            if (!readOwnerKey) return;
+            setFilterState((prev) => {
+                const base = prev.ownerKey === readOwnerKey ? prev.filters : defaultFilters;
+                return {
+                    ownerKey: readOwnerKey,
+                    filters: {
+                        ...base,
+                        paymentMethod,
+                        page: 1,
+                    },
+                    dateRangeError:
+                        prev.ownerKey === readOwnerKey ? prev.dateRangeError : null,
+                };
+            });
+        },
+        [readOwnerKey, defaultFilters]
+    );
 
-    const setDateRange = useCallback((startDate: string, endDate: string) => {
-        setFilters((prev) => ({
-            ...prev,
-            startDate,
-            endDate,
-            page: 1,
-        }));
-    }, []);
+    const setDateRange = useCallback(
+        (startDate: string, endDate: string) => {
+            if (!readOwnerKey) return;
+            const cleanStart = startDate.trim();
+            const cleanEnd = endDate.trim();
+
+            if (cleanStart && cleanEnd && cleanStart > cleanEnd) {
+                setFilterState((prev) => ({
+                    ownerKey: readOwnerKey,
+                    filters: prev.ownerKey === readOwnerKey ? prev.filters : defaultFilters,
+                    dateRangeError: 'From date must be on or before To date.',
+                }));
+                return;
+            }
+
+            setFilterState((prev) => {
+                const base = prev.ownerKey === readOwnerKey ? prev.filters : defaultFilters;
+                return {
+                    ownerKey: readOwnerKey,
+                    filters: {
+                        ...base,
+                        startDate: cleanStart,
+                        endDate: cleanEnd,
+                        page: 1,
+                    },
+                    dateRangeError: null,
+                };
+            });
+        },
+        [readOwnerKey, defaultFilters]
+    );
 
     const resetFilters = useCallback(() => {
-        setFilters(DEFAULT_QUEUE_FILTERS);
-    }, []);
+        if (!readOwnerKey) return;
+        setFilterState({
+            ownerKey: readOwnerKey,
+            filters: DEFAULT_QUEUE_FILTERS,
+            dateRangeError: null,
+        });
+    }, [readOwnerKey]);
+
+    useEffect(() => {
+        activeReadOwnerRef.current = readOwnerKey;
+        return () => {
+            requestVersionRef.current += 1;
+        };
+    }, [readOwnerKey]);
+
+    useEffect(() => {
+        activeIdentityRef.current = activeIdentityKey;
+        return () => {
+            inFlightDecisionIdentityRef.current = null;
+        };
+    }, [activeIdentityKey]);
 
     // Fetch payments
     useEffect(() => {
-        if (!isSchoolSession || !canReadPayments) {
+        const currentVersion = ++requestVersionRef.current;
+        if (!identity || !user || !readOwnerKey || !requestKey) {
             return;
         }
 
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = readOwnerKey;
         const abortController = new AbortController();
-        const cycleKey = `queue:${reloadCounter}:${filters.page}:${filters.limit}:${filters.search}:${filters.status}:${filters.paymentMethod}:${filters.startDate}:${filters.endDate}`;
 
         const query = {
             page: filters.page,
@@ -182,48 +325,66 @@ export function usePaymentVerificationQueue(
             endDate: filters.endDate || undefined,
         };
 
-        listPayments(query, tenantId, user, abortController.signal)
+        listPayments(query, identity.tenantId, user, abortController.signal)
             .then((data) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setPayments(data.items);
-                setPagination(data.pagination ?? null);
-                setError(null);
-                setIsBackendUnavailable(false);
-                setSettledKey(cycleKey);
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeReadOwnerRef.current,
+                        capturedOwner,
+                        requestVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setQueueState({
+                    ownerKey: capturedOwner,
+                    requestKey,
+                    payments: data.items,
+                    pagination: data.pagination ?? null,
+                    error: null,
+                    isBackendUnavailable: false,
+                });
             })
             .catch((err: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
                 if (err instanceof ApiError && err.isCancellation) return;
-
-                setPayments([]);
-                setPagination(null);
-
-                if (isFinanceBackendUnavailableError(err)) {
-                    setIsBackendUnavailable(true);
-                    setError(
-                        'Payment verification endpoint (GET /finance/payments) is pending backend service activation.'
-                    );
-                } else {
-                    setIsBackendUnavailable(false);
-                    setError(
-                        formatFinanceOperationError(
-                            err,
-                            'Failed to load payment verification queue.'
-                        )
-                    );
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeReadOwnerRef.current,
+                        capturedOwner,
+                        requestVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
                 }
-                setSettledKey(cycleKey);
+
+                const backendUnavailable = isFinanceBackendUnavailableError(err);
+                setQueueState({
+                    ownerKey: capturedOwner,
+                    requestKey,
+                    payments: [],
+                    pagination: null,
+                    isBackendUnavailable: backendUnavailable,
+                    error: backendUnavailable
+                        ? 'Payment verification endpoint (GET /finance/payments) is pending backend service activation.'
+                        : formatFinanceOperationError(
+                              err,
+                              'Failed to load payment verification queue.'
+                          ),
+                });
             });
 
         return () => {
             abortController.abort();
         };
     }, [
-        isSchoolSession,
-        canReadPayments,
-        tenantId,
+        identity,
         user,
-        reloadCounter,
+        readOwnerKey,
+        requestKey,
         filters.page,
         filters.limit,
         filters.search,
@@ -233,6 +394,18 @@ export function usePaymentVerificationQueue(
         filters.endDate,
     ]);
 
+    const isDecisionOwned =
+        Boolean(activeIdentityKey) && decisionState.identityKey === activeIdentityKey;
+    const hasDecisionPermission =
+        decisionState.decisionType === 'APPROVE'
+            ? canVerifyPayments
+            : decisionState.decisionType === 'REJECT'
+              ? canRejectPayments
+              : false;
+    const isSubmittingDecision =
+        isDecisionOwned && hasDecisionPermission ? decisionState.isSubmitting : false;
+    const decisionError = isDecisionOwned && hasDecisionPermission ? decisionState.error : null;
+
     // Submit Verification Decision
     const submitDecision = useCallback(
         async (
@@ -240,7 +413,7 @@ export function usePaymentVerificationQueue(
             decision: 'APPROVE' | 'REJECT',
             note?: string | null
         ): Promise<PaymentVerificationResponse> => {
-            if (!user || !tenantId || classification !== 'SCHOOL') {
+            if (!identity || !user) {
                 throw new Error('A verified school session is required.');
             }
 
@@ -256,12 +429,25 @@ export function usePaymentVerificationQueue(
                 );
             }
 
-            if (isSubmittingDecision) {
+            if (payment.tenantId.trim() !== identity.tenantId) {
+                throw new Error(
+                    'Security violation: payment record belongs to a different school tenant.'
+                );
+            }
+
+            if (inFlightDecisionIdentityRef.current === identity.identityKey) {
                 throw new Error('A decision is already being submitted. Please wait.');
             }
 
-            setIsSubmittingDecision(true);
-            setDecisionError(null);
+            const capturedIdentityKey = identity.identityKey;
+            const capturedReadOwner = readOwnerKey;
+            inFlightDecisionIdentityRef.current = capturedIdentityKey;
+            setDecisionState({
+                identityKey: capturedIdentityKey,
+                decisionType: decision,
+                isSubmitting: true,
+                error: null,
+            });
 
             try {
                 const response = await submitPaymentVerification(
@@ -271,37 +457,69 @@ export function usePaymentVerificationQueue(
                         decision,
                         note: note ?? null,
                     },
-                    tenantId,
+                    identity.tenantId,
                     user
                 );
 
-                // Reconcile authoritative record in queue state
-                setPayments((prev) =>
-                    prev.map((item) => (item.id === response.payment.id ? response.payment : item))
-                );
+                // Reconcile authoritative record only if the same owner still holds the queue
+                if (activeIdentityRef.current === capturedIdentityKey) {
+                    setQueueState((prev) => {
+                        if (!capturedReadOwner || prev.ownerKey !== capturedReadOwner) {
+                            return prev;
+                        }
+                        if (activeReadOwnerRef.current !== capturedReadOwner) {
+                            return prev;
+                        }
+                        return {
+                            ...prev,
+                            payments: prev.payments.map((item) =>
+                                item.id === response.payment.id ? response.payment : item
+                            ),
+                        };
+                    });
+                }
 
                 return response;
             } catch (err: unknown) {
-                const message = formatFinanceOperationError(
-                    err,
-                    'Failed to submit payment decision.'
-                );
-                setDecisionError(message);
+                if (activeIdentityRef.current === capturedIdentityKey) {
+                    const message = formatFinanceOperationError(
+                        err,
+                        'Failed to submit payment decision.'
+                    );
+                    setDecisionState({
+                        identityKey: capturedIdentityKey,
+                        decisionType: decision,
+                        isSubmitting: false,
+                        error: message,
+                    });
+                }
                 throw err;
             } finally {
-                setIsSubmittingDecision(false);
+                if (inFlightDecisionIdentityRef.current === capturedIdentityKey) {
+                    inFlightDecisionIdentityRef.current = null;
+                }
+                if (activeIdentityRef.current === capturedIdentityKey) {
+                    setDecisionState((prev) =>
+                        prev.identityKey === capturedIdentityKey
+                            ? { ...prev, isSubmitting: false }
+                            : prev
+                    );
+                }
             }
         },
-        [user, tenantId, classification, canVerifyPayments, canRejectPayments, isSubmittingDecision]
+        [identity, user, readOwnerKey, canVerifyPayments, canRejectPayments]
     );
 
+    const isQueueOwned = Boolean(readOwnerKey) && queueState.ownerKey === readOwnerKey;
+
     return {
-        payments,
-        pagination,
+        payments: isQueueOwned ? queueState.payments : [],
+        pagination: isQueueOwned ? queueState.pagination : null,
         isLoading,
-        error,
-        isBackendUnavailable,
+        error: isQueueOwned ? queueState.error : null,
+        isBackendUnavailable: isQueueOwned ? queueState.isBackendUnavailable : false,
         filters,
+        dateRangeError,
         setPage,
         setSearch,
         setStatusFilter,

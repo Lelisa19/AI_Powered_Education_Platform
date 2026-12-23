@@ -1,6 +1,6 @@
 // frontend/src/app/router/index.tsx
 import React, { Suspense, lazy } from 'react';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { useTenantContext } from '../providers/TenantProvider';
 
 // Shared Guards & Layouts
@@ -30,8 +30,8 @@ import { SchoolLandingPage } from '../../modules/website-builder/pages/SchoolLan
 
 // School Dashboards
 import { SchoolAdminRoutes } from './school-admin.routes';
-import { TeacherDashboardPage } from '../../modules/teachers/pages/TeacherDashboardPage';
-import { StudentDashboardPage } from '../../modules/students/pages/StudentDashboardPage';
+import { TeacherRoutes } from './teacher.routes';
+import { StudentRoutes } from './student.routes';
 import { AccountantRoutes } from './accountant.routes';
 
 // Fallback components
@@ -74,6 +74,7 @@ const PlatformAdminRouter = () => (
   <Routes>
     <Route element={<PublicRoute />}>
       <Route path="/" element={<PlatformLoginPage />} />
+      <Route path="/login" element={<Navigate to="/" replace />} />
       <Route
         path="/accept-invitation"
         element={
@@ -116,10 +117,10 @@ const SchoolRouter = () => (
           <Route path="/admin/*" element={<SchoolAdminRoutes />} />
         </Route>
         <Route element={<RoleGuard roles={['TEACHER']} />}>
-          <Route path="/teacher/*" element={<TeacherDashboardPage />} />
+          <Route path="/teacher/*" element={<TeacherRoutes />} />
         </Route>
         <Route element={<RoleGuard roles={['STUDENT']} />}>
-          <Route path="/student/*" element={<StudentDashboardPage />} />
+          <Route path="/student/*" element={<StudentRoutes />} />
         </Route>
         <Route element={<RoleGuard roles={['SCHOOL_ACCOUNTANT']} />}>
           <Route path="/accountant/*" element={<AccountantRoutes />} />

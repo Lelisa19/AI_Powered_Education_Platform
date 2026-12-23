@@ -4,7 +4,7 @@ import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../../../hooks/useAuth';
 import { getAuthorizedRedirectPath, getDefaultDashboard } from '../../../utils/authorization';
 import { useTenantContext } from '../../../app/providers/TenantProvider';
-import { env } from '../../../config/env';
+import { isSchoolDevAuthEligible } from '../../../config/app-config';
 
 const LoginPage: React.FC = () => {
     const { login } = useAuth();
@@ -21,13 +21,9 @@ const LoginPage: React.FC = () => {
 
     const successMessage = (location.state as { message?: string } | null)?.message;
 
-    const normalizedHostname = (hostname || '').trim().toLowerCase().replace(/\.+$/, '');
     const isDevSchoolAuthActive =
         import.meta.env.DEV &&
-        env.ENABLE_SCHOOL_DEV_AUTH &&
-        classification === 'SCHOOL' &&
-        Boolean(env.DEV_SCHOOL_DOMAIN) &&
-        normalizedHostname === env.DEV_SCHOOL_DOMAIN.toLowerCase();
+        isSchoolDevAuthEligible(classification, hostname);
 
     const handleSelectDevAccount = (devEmail: string, devPass: string) => {
         setEmail(devEmail);
@@ -95,9 +91,9 @@ const LoginPage: React.FC = () => {
                                 Development Test Accounts
                             </div>
                             <p className="mt-1 text-[11px] text-amber-700">
-                                Local frontend testing fixtures (password: <code className="font-mono text-[10px] font-bold">LocalSchoolAdmin2026!</code> / <code className="font-mono text-[10px] font-bold">LocalRestrictedAdmin2026!</code> / <code className="font-mono text-[10px] font-bold">LocalAccountant2026!</code>)
+                                Local frontend testing fixtures (password: <code className="font-mono text-[10px] font-bold">LocalSchoolAdmin2026!</code> / <code className="font-mono text-[10px] font-bold">LocalRestrictedAdmin2026!</code> / <code className="font-mono text-[10px] font-bold">LocalAccountant2026!</code> / <code className="font-mono text-[10px] font-bold">LocalTeacher2026!</code> / <code className="font-mono text-[10px] font-bold">LocalStudent2026!</code>)
                             </p>
-                            <div className="mt-2.5 flex flex-col gap-1.5 sm:flex-row">
+                            <div className="mt-2.5 flex flex-wrap gap-1.5">
                                 <button
                                     type="button"
                                     onClick={() => handleSelectDevAccount('admin@school.local.test', 'LocalSchoolAdmin2026!')}
@@ -118,6 +114,20 @@ const LoginPage: React.FC = () => {
                                     className="flex-1 rounded border border-amber-300 bg-white px-2.5 py-1 text-center text-xs font-medium text-amber-900 shadow-sm hover:bg-amber-100/60 focus:outline-none"
                                 >
                                     Accountant
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleSelectDevAccount('teacher@school.local.test', 'LocalTeacher2026!')}
+                                    className="flex-1 rounded border border-amber-300 bg-white px-2.5 py-1 text-center text-xs font-medium text-amber-900 shadow-sm hover:bg-amber-100/60 focus:outline-none"
+                                >
+                                    Teacher
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleSelectDevAccount('student@school.local.test', 'LocalStudent2026!')}
+                                    className="flex-1 rounded border border-amber-300 bg-white px-2.5 py-1 text-center text-xs font-medium text-amber-900 shadow-sm hover:bg-amber-100/60 focus:outline-none"
+                                >
+                                    Student
                                 </button>
                             </div>
                         </div>

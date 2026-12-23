@@ -51,3 +51,38 @@ export function classifyConfiguredDomain(
 
     return 'PENDING_RESOLUTION';
 }
+
+export function matchesConfiguredDevSchoolDomain(
+    rawHostname: string | null | undefined,
+    isDevMode: boolean = import.meta.env.DEV,
+    enableSchoolDevAuth: boolean = env.ENABLE_SCHOOL_DEV_AUTH,
+    configuredDevSchoolDomain: string = env.DEV_SCHOOL_DOMAIN
+): boolean {
+    if (!isDevMode || !enableSchoolDevAuth) {
+        return false;
+    }
+
+    const normalizedHost = normalizeDomainHostname(rawHostname ?? '');
+    const normalizedConfigured = parseExactDomain(configuredDevSchoolDomain);
+
+    return Boolean(normalizedHost && normalizedConfigured && normalizedHost === normalizedConfigured);
+}
+
+export function isSchoolDevAuthEligible(
+    classification: DomainClassification,
+    rawHostname: string | null | undefined,
+    isDevMode: boolean = import.meta.env.DEV,
+    enableSchoolDevAuth: boolean = env.ENABLE_SCHOOL_DEV_AUTH,
+    configuredDevSchoolDomain: string = env.DEV_SCHOOL_DOMAIN
+): boolean {
+    if (classification !== 'SCHOOL') {
+        return false;
+    }
+
+    return matchesConfiguredDevSchoolDomain(
+        rawHostname,
+        isDevMode,
+        enableSchoolDevAuth,
+        configuredDevSchoolDomain
+    );
+}

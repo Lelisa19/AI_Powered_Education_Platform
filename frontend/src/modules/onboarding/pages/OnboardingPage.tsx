@@ -1,9 +1,15 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DashboardEmptyState } from '../../../components/Dashboards/DashboardEmptyState';
 import { DashboardOverviewCard } from '../../../components/Dashboards/DashboardOverviewCard';
 import { DashboardPageHeader } from '../../../components/Dashboards/DashboardPageHeader';
 import { PLATFORM_PERMISSIONS } from '../../../constants/permissions';
 import { usePermissions } from '../../../hooks/usePermissions';
+import {
+    isPlatformRequestCancellation,
+    shouldCommitScopedPlatformResponse,
+    usePlatformOwnerKey,
+    type PlatformOwnerScopeOptions,
+} from '../../platform-admin/utils/platform-owner-scope';
 import type { PaginationMeta } from '../../../types/api.types';
 import type { ManagedTenant } from '../../tenants/types/tenant-management.types';
 import { DomainVerificationBadge } from '../../domains/components/DomainVerificationBadge';
@@ -31,6 +37,12 @@ import {
 } from '../utils/onboarding-formatters';
 
 const DEFAULT_PAGE_SIZE = 10;
+const EMPTY_RECORDS: SchoolOnboardingRecord[] = [];
+
+const ONBOARDING_PAGE_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'onboarding-page',
+    requiredPermissions: [PLATFORM_PERMISSIONS.ONBOARDING_MANAGE],
+};
 
 interface OnboardingQueryState {
     page: number;
@@ -44,9 +56,28 @@ interface OnboardingFetchError {
     isBackendUnavailable: boolean;
 }
 
+interface ScopedOnboardingState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    commitVersion: number;
+    records: SchoolOnboardingRecord[];
+    pagination: PaginationMeta | null;
+    fetchError: OnboardingFetchError | null;
+}
+
+const EMPTY_SCOPED_ONBOARDING_STATE: ScopedOnboardingState = {
+    ownerKey: null,
+    requestKey: null,
+    commitVersion: 0,
+    records: EMPTY_RECORDS,
+    pagination: null,
+    fetchError: null,
+};
+
 export const OnboardingPage: React.FC = () => {
     const { hasPermission } = usePermissions();
     const canManageOnboarding = hasPermission(PLATFORM_PERMISSIONS.ONBOARDING_MANAGE);
+    const ownerKey = usePlatformOwnerKey(ONBOARDING_PAGE_OWNER_SCOPE);
 
     const [query, setQuery] = useState<OnboardingQueryState>({
         page: 1,
@@ -57,56 +88,163 @@ export const OnboardingPage: React.FC = () => {
     const [searchInput, setSearchInput] = useState('');
     const [reloadCounter, setReloadCounter] = useState(0);
 
-    const [records, setRecords] = useState<SchoolOnboardingRecord[]>([]);
-    const [pagination, setPagination] = useState<PaginationMeta | null>(null);
-    const [isLoading, setIsLoading] = useState(true);
-    const [fetchError, setFetchError] = useState<OnboardingFetchError | null>(null);
+    const [onboardingState, setOnboardingState] = useState<ScopedOnboardingState>(
+        EMPTY_SCOPED_ONBOARDING_STATE
+    );
 
     const [selectedRecord, setSelectedRecord] = useState<SchoolOnboardingRecord | null>(null);
     const [isInviteModalOpen, setIsInviteModalOpen] = useState(false);
     const [inviteLockedTenant, setInviteLockedTenant] = useState<ManagedTenant | null>(null);
     const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
+    const activeOwnerRef = useRef<string | null>(ownerKey);
     const requestVersionRef = useRef(0);
+    const isMountedRef = useRef(true);
 
     useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
+
+    const queryKey = useMemo(() => JSON.stringify(query), [query]);
+    const requestKey = ownerKey ? `${ownerKey}::${queryKey}::${reloadCounter}` : null;
+
+    useEffect(() => {
+        activeOwnerRef.current = ownerKey;
+        const leavingOwnerKey = ownerKey;
+
+        return () => {
+            const leavingVersion = requestVersionRef.current;
+            if (activeOwnerRef.current === leavingOwnerKey) {
+                activeOwnerRef.current = null;
+            }
+            requestVersionRef.current += 1;
+
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    if (!isMountedRef.current) return;
+                    setOnboardingState((prev) =>
+                        prev.ownerKey === leavingOwnerKey && prev.commitVersion <= leavingVersion
+                            ? EMPTY_SCOPED_ONBOARDING_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [ownerKey]);
+
+    useEffect(() => {
+        if (!requestKey || !ownerKey) return;
+
+        const controller = new AbortController();
+        const capturedOwnerKey = ownerKey;
+        const capturedRequestKey = requestKey;
         const currentVersion = ++requestVersionRef.current;
 
-        listOnboardingRecords({
-            page: query.page,
-            limit: DEFAULT_PAGE_SIZE,
-            search: query.search || undefined,
-            onboardingStatus: query.onboardingStatus || undefined,
-            currentStage: query.currentStage || undefined,
-        })
+        listOnboardingRecords(
+            {
+                page: query.page,
+                limit: DEFAULT_PAGE_SIZE,
+                search: query.search || undefined,
+                onboardingStatus: query.onboardingStatus || undefined,
+                currentStage: query.currentStage || undefined,
+            },
+            controller.signal
+        )
             .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setRecords(response.items);
-                setPagination(response.pagination);
-                setFetchError(null);
-            })
-            .catch((error: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setRecords([]);
-                setPagination(null);
-                setFetchError({
-                    isBackendUnavailable: isOnboardingBackendUnavailableError(error),
-                    message:
-                        error instanceof Error && error.message
-                            ? error.message
-                            : 'Failed to load onboarding directory.',
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        requestVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setOnboardingState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    records: response.items,
+                    pagination: response.pagination,
+                    fetchError: null,
                 });
             })
-            .finally(() => {
-                if (currentVersion === requestVersionRef.current) {
-                    setIsLoading(false);
+            .catch((error: unknown) => {
+                if (isPlatformRequestCancellation(error, controller.signal)) {
+                    if (
+                        !controller.signal.aborted &&
+                        shouldCommitScopedPlatformResponse(
+                            activeOwnerRef.current,
+                            capturedOwnerKey,
+                            requestVersionRef.current,
+                            currentVersion,
+                            false
+                        )
+                    ) {
+                        setOnboardingState((prev) =>
+                            prev.ownerKey === capturedOwnerKey
+                                ? { ...prev, requestKey: capturedRequestKey }
+                                : {
+                                      ...EMPTY_SCOPED_ONBOARDING_STATE,
+                                      ownerKey: capturedOwnerKey,
+                                      requestKey: capturedRequestKey,
+                                      commitVersion: currentVersion,
+                                  }
+                        );
+                    }
+                    return;
                 }
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        requestVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setOnboardingState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    records: EMPTY_RECORDS,
+                    pagination: null,
+                    fetchError: {
+                        isBackendUnavailable: isOnboardingBackendUnavailableError(error),
+                        message:
+                            error instanceof Error && error.message
+                                ? error.message
+                                : 'Failed to load onboarding directory.',
+                    },
+                });
             });
-    }, [query, reloadCounter]);
+
+        return () => {
+            controller.abort();
+        };
+    }, [requestKey, ownerKey, query]);
+
+    const isOwnerMatch = Boolean(ownerKey && onboardingState.ownerKey === ownerKey);
+    const records = isOwnerMatch ? onboardingState.records : EMPTY_RECORDS;
+    const pagination = isOwnerMatch ? onboardingState.pagination : null;
+    const fetchError = isOwnerMatch ? onboardingState.fetchError : null;
+    const isLoading =
+        Boolean(requestKey) && !(isOwnerMatch && onboardingState.requestKey === requestKey);
 
     const triggerReload = useCallback((nextQuery?: OnboardingQueryState) => {
-        setIsLoading(true);
-        setFetchError(null);
+        const currentOwner = activeOwnerRef.current;
+        if (!currentOwner) return;
+
+        setOnboardingState((prev) =>
+            prev.ownerKey === currentOwner ? { ...prev, fetchError: null } : prev
+        );
         if (nextQuery) {
             setQuery(nextQuery);
         } else {
@@ -156,10 +294,18 @@ export const OnboardingPage: React.FC = () => {
     };
 
     const handleRecordUpdated = (updatedRecord: SchoolOnboardingRecord, notice?: string) => {
-        setRecords((prev) =>
-            prev.map((item) =>
-                item.tenant.id === updatedRecord.tenant.id ? updatedRecord : item
-            )
+        const currentOwner = activeOwnerRef.current;
+        if (!currentOwner) return;
+
+        setOnboardingState((prev) =>
+            prev.ownerKey === currentOwner
+                ? {
+                      ...prev,
+                      records: prev.records.map((item) =>
+                          item.tenant.id === updatedRecord.tenant.id ? updatedRecord : item
+                      ),
+                  }
+                : prev
         );
         setSelectedRecord(updatedRecord);
         if (notice) {

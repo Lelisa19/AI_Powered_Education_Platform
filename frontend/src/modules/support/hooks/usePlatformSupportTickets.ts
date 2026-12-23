@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError } from '../../../services/api/api-error';
+import { useCallback, useMemo } from 'react';
+import { PLATFORM_PERMISSIONS } from '../../../constants/permissions';
 import type { PaginationMeta } from '../../../types/api.types';
+import {
+    useScopedPlatformQuery,
+    type PlatformOwnerScopeOptions,
+} from '../../platform-admin/utils/platform-owner-scope';
 import {
     isPlatformSupportBackendUnavailableError,
     listSupportTickets,
@@ -32,88 +36,91 @@ export interface SupportTicketFetchError {
     isBackendUnavailable: boolean;
 }
 
+interface SupportTicketListData {
+    items: PlatformSupportTicket[];
+    pagination: PaginationMeta | null;
+}
+
+const EMPTY_TICKET_DATA: SupportTicketListData = {
+    items: [],
+    pagination: null,
+};
+
+const SUPPORT_TICKETS_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'support-tickets',
+    requiredPermissions: [PLATFORM_PERMISSIONS.SUPPORT_MANAGE],
+};
+
+function mapSupportTicketError(err: unknown): SupportTicketFetchError {
+    return {
+        isBackendUnavailable: isPlatformSupportBackendUnavailableError(err),
+        message:
+            err instanceof Error && err.message
+                ? err.message
+                : 'Failed to load support tickets.',
+    };
+}
+
 export function usePlatformSupportTickets(
     enabled: boolean,
     query: SupportTicketQueryState
 ) {
-    const [tickets, setTickets] = useState<PlatformSupportTicket[]>([]);
-    const [pagination, setPagination] = useState<PaginationMeta | null>(null);
-    const [fetchError, setFetchError] = useState<SupportTicketFetchError | null>(null);
-    const [reloadCounter, setReloadCounter] = useState(0);
-    const [settledKey, setSettledKey] = useState<string | null>(null);
+    const queryKey = useMemo(() => JSON.stringify(query), [query]);
 
-    const requestVersionRef = useRef(0);
-    const currentFetchKey = enabled ? `${JSON.stringify(query)}:${reloadCounter}` : 'disabled';
-    const isLoading = enabled && settledKey !== currentFetchKey;
+    const fetcher = useCallback(
+        (signal: AbortSignal) =>
+            listSupportTickets(
+                {
+                    page: query.page,
+                    limit: SUPPORT_TICKETS_DEFAULT_PAGE_SIZE,
+                    search: query.search || undefined,
+                    status: query.status || undefined,
+                    priority: query.priority || undefined,
+                    category: query.category || undefined,
+                    tenantId: query.tenantId || undefined,
+                    sortBy: query.sortBy,
+                    sortOrder: query.sortOrder,
+                },
+                signal
+            ).then((response) => ({
+                items: response.items,
+                pagination: response.pagination,
+            })),
+        [query]
+    );
 
-    useEffect(() => {
-        if (!enabled) return;
+    const { ownerKey, data, error, isLoading, reload, updateDataIfOwned } =
+        useScopedPlatformQuery<SupportTicketListData, SupportTicketFetchError>({
+            scope: SUPPORT_TICKETS_OWNER_SCOPE,
+            enabled,
+            queryKey,
+            initialData: EMPTY_TICKET_DATA,
+            fetcher,
+            mapError: mapSupportTicketError,
+        });
 
-        const cycleKey = `${JSON.stringify(query)}:${reloadCounter}`;
-        const currentVersion = ++requestVersionRef.current;
-        const controller = new AbortController();
-
-        listSupportTickets(
-            {
-                page: query.page,
-                limit: SUPPORT_TICKETS_DEFAULT_PAGE_SIZE,
-                search: query.search || undefined,
-                status: query.status || undefined,
-                priority: query.priority || undefined,
-                category: query.category || undefined,
-                tenantId: query.tenantId || undefined,
-                sortBy: query.sortBy,
-                sortOrder: query.sortOrder,
-            },
-            controller.signal
-        )
-            .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setTickets(response.items);
-                setPagination(response.pagination);
-                setFetchError(null);
-                setSettledKey(cycleKey);
-            })
-            .catch((err: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                if (err instanceof ApiError && err.isCancellation) return;
-
-                setTickets([]);
-                setPagination(null);
-                setFetchError({
-                    isBackendUnavailable: isPlatformSupportBackendUnavailableError(err),
-                    message:
-                        err instanceof Error && err.message
-                            ? err.message
-                            : 'Failed to load support tickets.',
-                });
-                setSettledKey(cycleKey);
-            });
-
-        return () => {
-            controller.abort();
-        };
-    }, [enabled, query, reloadCounter]);
-
-    const reloadTickets = useCallback(() => {
-        if (!enabled) return;
-        setFetchError(null);
-        setReloadCounter((count) => count + 1);
-    }, [enabled]);
-
-    const replaceTicketInList = useCallback((updatedTicket: PlatformSupportTicket) => {
-        setTickets((prev) =>
-            prev.map((item) => (item.id === updatedTicket.id ? { ...item, ...updatedTicket } : item))
-        );
-    }, []);
+    const replaceTicketInList = useCallback(
+        (updatedTicket: PlatformSupportTicket) => {
+            if (!ownerKey) return;
+            updateDataIfOwned(
+                (prev) => ({
+                    ...prev,
+                    items: prev.items.map((item) =>
+                        item.id === updatedTicket.id ? { ...item, ...updatedTicket } : item
+                    ),
+                }),
+                ownerKey
+            );
+        },
+        [ownerKey, updateDataIfOwned]
+    );
 
     return {
-        tickets: enabled ? tickets : [],
-        pagination: enabled ? pagination : null,
+        tickets: data.items,
+        pagination: data.pagination,
         isLoading,
-        fetchError: enabled ? fetchError : null,
-        reloadTickets,
+        fetchError: error,
+        reloadTickets: reload,
         replaceTicketInList,
     };
 }
-

@@ -1,19 +1,26 @@
-import type { AxiosProgressEvent } from 'axios';
-import { PERMISSIONS } from '../../../constants/permissions';
+import axios, { type AxiosProgressEvent } from 'axios';
+import { PERMISSIONS, SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS } from '../../../constants/permissions';
 import { apiClient } from '../../../services/api/api-client';
 import { API_ENDPOINTS } from '../../../services/api/api-endpoints';
 import { ApiError, normalizeApiError } from '../../../services/api/api-error';
 import { uploadFile } from '../../../services/api/upload-client';
 import type { PaginationMeta } from '../../../types/api.types';
 import type { AuthenticatedUser } from '../../../types/auth';
-import { hasAnyPermission } from '../../../utils/authorization';
+import { hasAllPermissions, hasAnyPermission } from '../../../utils/authorization';
 import {
+    FINANCE_LIMITS,
+    fromMinorUnits,
     isPaymentMethod,
     isPaymentStatus,
+    isSupportedReceiptMimeType,
+    isValidPaymentCalendarDate,
+    toMinorUnits,
     validatePaymentVerificationDecision,
     validateReceiptFile,
 } from '../schemas/accountant-schema';
 import type {
+    CreatePaymentRequest,
+    CreatePaymentResponse,
     FeeAssignment,
     FeeAssignmentListResponse,
     FeeCategory,
@@ -31,6 +38,8 @@ import type {
     PaymentVerificationMetadata,
     PaymentVerificationRequest,
     PaymentVerificationResponse,
+    ReceiptMimeType,
+    RetrievedPaymentReceipt,
     StudentBalanceListResponse,
     StudentBalanceSummary,
     StudentPaymentHistoryResponse,
@@ -53,6 +62,52 @@ const FORBIDDEN_FINANCE_SECRET_KEYS = [
     'clientSecret',
 ] as const;
 
+const FORBIDDEN_RECEIPT_STORAGE_KEYS = [
+    'storagePath',
+    'diskPath',
+    'localPath',
+    'filePath',
+    'bucket',
+    'objectKey',
+    's3Key',
+    'signedToken',
+] as const;
+
+const DISALLOWED_RECEIPT_MIME_TYPES = new Set<string>([
+    'text/html',
+    'application/xhtml+xml',
+    'image/svg+xml',
+    'text/javascript',
+    'application/javascript',
+    'application/ecmascript',
+    'text/plain',
+    'text/xml',
+    'application/xml',
+    'application/x-msdownload',
+    'application/x-sh',
+]);
+
+const DISALLOWED_SIGNED_URL_EXTENSIONS = [
+    '.html',
+    '.htm',
+    '.xhtml',
+    '.svg',
+    '.js',
+    '.mjs',
+    '.cjs',
+    '.php',
+    '.asp',
+    '.aspx',
+    '.jsp',
+    '.exe',
+    '.bat',
+    '.cmd',
+    '.sh',
+    '.ps1',
+    '.msi',
+    '.dll',
+] as const;
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -68,28 +123,110 @@ function assertNoExposedSensitiveFields(obj: Record<string, unknown>, context: s
     }
 }
 
+function assertNoExposedReceiptStorageFields(obj: Record<string, unknown>, context: string): void {
+    assertNoExposedSensitiveFields(obj, context);
+    for (const key of FORBIDDEN_RECEIPT_STORAGE_KEYS) {
+        if (key in obj && obj[key] !== undefined && obj[key] !== null) {
+            throw new ApiError(
+                `Security violation: ${context} response exposed internal storage paths or bucket metadata.`,
+                502
+            );
+        }
+    }
+}
+
+function sanitizeSignedReceiptUrl(rawUrl: unknown): string {
+    if (typeof rawUrl !== 'string') {
+        throw new ApiError(
+            'Invalid backend receipt response: missing temporary signed receipt URL.',
+            502
+        );
+    }
+
+    const trimmed = rawUrl.trim();
+    if (!trimmed || /\s/.test(trimmed)) {
+        throw new ApiError('Security violation: Malformed receipt delivery URL.', 502);
+    }
+
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw new ApiError(
+            'Security violation: Opaque storage references cannot be rendered as direct URLs.',
+            502
+        );
+    }
+
+    if (!parsed.hostname || parsed.username || parsed.password) {
+        throw new ApiError('Security violation: Receipt URL contains invalid host or credentials.', 502);
+    }
+
+    const isLoopbackHost =
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === '[::1]' ||
+        parsed.hostname === '::1';
+
+    const isAllowedProtocol =
+        parsed.protocol === 'https:' ||
+        (import.meta.env.DEV && parsed.protocol === 'http:' && isLoopbackHost);
+
+    if (!isAllowedProtocol) {
+        throw new ApiError(
+            'Security violation: Remote receipt URLs must use HTTPS.',
+            502
+        );
+    }
+
+    const lowerPath = parsed.pathname.toLowerCase();
+    if (DISALLOWED_SIGNED_URL_EXTENSIONS.some((ext) => lowerPath.endsWith(ext))) {
+        throw new ApiError(
+            'Security violation: Unsupported HTML or executable receipt target.',
+            502
+        );
+    }
+
+    return parsed.toString();
+}
+
 /**
- * Validates that the active session matches the expected school tenant and has at least
- * one of the required functional permissions.
- * Note: Frontend checks provide UI routing/guarding only; authoritative RBAC is enforced
- * by the backend.
+ * Validates that the active authenticated session belongs to a school tenant
+ * matching the resolved domain context and returns the session's authoritative tenant ID.
+ * Note: Frontend checks provide UI/service-boundary guarding only; authoritative RBAC
+ * and tenant isolation are enforced by the backend.
  */
-function assertFinanceActorAuthorizedAny(
+function assertFinanceActorSession(
     actor: AuthenticatedUser | null,
-    expectedTenantId: string | null | undefined,
-    requiredPermissions: readonly string[]
+    expectedTenantId: string | null | undefined
 ): string {
     if (typeof expectedTenantId !== 'string' || expectedTenantId.trim() === '') {
         throw new ApiError('Verified school tenant context is required.', 400);
     }
-    const cleanTenantId = expectedTenantId.trim();
+    const cleanExpectedTenantId = expectedTenantId.trim();
 
-    if (!actor || actor.accountType !== 'SCHOOL' || actor.tenantId !== cleanTenantId) {
+    if (
+        !actor ||
+        actor.accountType !== 'SCHOOL' ||
+        typeof actor.tenantId !== 'string' ||
+        actor.tenantId.trim() === '' ||
+        actor.tenantId.trim() !== cleanExpectedTenantId
+    ) {
         throw new ApiError(
             'Forbidden: Verified school session matching the active tenant is required.',
             403
         );
     }
+
+    return actor.tenantId.trim();
+}
+
+function assertFinanceActorAuthorizedAny(
+    actor: AuthenticatedUser | null,
+    expectedTenantId: string | null | undefined,
+    requiredPermissions: readonly string[]
+): string {
+    const sessionTenantId = assertFinanceActorSession(actor, expectedTenantId);
 
     if (!hasAnyPermission(actor, [...requiredPermissions])) {
         throw new ApiError(
@@ -98,7 +235,24 @@ function assertFinanceActorAuthorizedAny(
         );
     }
 
-    return cleanTenantId;
+    return sessionTenantId;
+}
+
+function assertFinanceActorAuthorizedAll(
+    actor: AuthenticatedUser | null,
+    expectedTenantId: string | null | undefined,
+    requiredPermissions: readonly string[]
+): string {
+    const sessionTenantId = assertFinanceActorSession(actor, expectedTenantId);
+
+    if (requiredPermissions.length === 0 || !hasAllPermissions(actor, [...requiredPermissions])) {
+        throw new ApiError(
+            `Forbidden: Requires all of [${requiredPermissions.join(', ')}].`,
+            403
+        );
+    }
+
+    return sessionTenantId;
 }
 
 function assertMatchingTenantId(
@@ -359,12 +513,16 @@ function parseFeeAssignment(raw: unknown, expectedTenantId: string): FeeAssignme
 
 function parseStudentBalanceSummary(
     raw: unknown,
+    expectedTenantId: string,
     expectedStudentId?: string
 ): StudentBalanceSummary {
     if (!isPlainObject(raw)) {
         throw new ApiError('Invalid backend student balance payload.', 502);
     }
     assertNoExposedSensitiveFields(raw, 'Student balance');
+
+    const tenantId = parseRequiredString(raw.tenantId, 'balance.tenantId');
+    assertMatchingTenantId(tenantId, expectedTenantId, 'student balance');
 
     const studentId = parseRequiredString(raw.studentId, 'balance.studentId');
     if (expectedStudentId && studentId !== expectedStudentId) {
@@ -394,6 +552,7 @@ function parseStudentBalanceSummary(
     const currency = parseRequiredString(raw.currency ?? 'ETB', 'balance.currency');
 
     return {
+        tenantId,
         studentId,
         student: parseStudentSummary(raw.student),
         currency,
@@ -502,6 +661,11 @@ export function formatFinanceOperationError(
             return error.message && error.message.trim() !== ''
                 ? `Conflict: ${error.message}`
                 : 'Conflict (HTTP 409): This payment record has already been decided or updated by another user.';
+        }
+        if (error.statusCode === 410) {
+            return error.message && error.message.trim() !== ''
+                ? error.message
+                : 'The temporary receipt access link has expired. Retry to request a fresh receipt link.';
         }
         if (error.statusCode === 404) {
             return error.message && error.message.trim() !== ''
@@ -644,7 +808,7 @@ export async function getPaymentById(
 
 /**
  * Retrieves a student's complete financial history including payments and balance.
- * Requires `payments.read`.
+ * Requires both `payments.read` and `students.read`.
  */
 export async function getStudentPaymentHistory(
     studentId: string,
@@ -652,9 +816,11 @@ export async function getStudentPaymentHistory(
     actor: AuthenticatedUser | null,
     signal?: AbortSignal
 ): Promise<StudentPaymentHistoryResponse> {
-    const cleanTenantId = assertFinanceActorAuthorizedAny(actor, expectedTenantId, [
-        PERMISSIONS.PAYMENTS.READ,
-    ]);
+    const cleanTenantId = assertFinanceActorAuthorizedAll(
+        actor,
+        expectedTenantId,
+        SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS.STUDENTS
+    );
 
     const cleanStudentId = studentId.trim();
     if (!cleanStudentId) {
@@ -682,6 +848,7 @@ export async function getStudentPaymentHistory(
 
         const balanceSummary = parseStudentBalanceSummary(
             payload.balanceSummary ?? payload.balance ?? {},
+            cleanTenantId,
             cleanStudentId
         );
 
@@ -699,7 +866,7 @@ export async function getStudentPaymentHistory(
 
 /**
  * Retrieves a student's balance summary directly.
- * Requires `payments.read`.
+ * Requires both `payments.read` and `students.read`.
  */
 export async function getStudentBalanceSummary(
     studentId: string,
@@ -707,7 +874,11 @@ export async function getStudentBalanceSummary(
     actor: AuthenticatedUser | null,
     signal?: AbortSignal
 ): Promise<StudentBalanceSummary> {
-    assertFinanceActorAuthorizedAny(actor, expectedTenantId, [PERMISSIONS.PAYMENTS.READ]);
+    const cleanTenantId = assertFinanceActorAuthorizedAll(
+        actor,
+        expectedTenantId,
+        SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS.STUDENTS
+    );
 
     const cleanStudentId = studentId.trim();
     if (!cleanStudentId) {
@@ -720,7 +891,7 @@ export async function getStudentBalanceSummary(
             { signal }
         );
         const payload = response.data;
-        return parseStudentBalanceSummary(payload, cleanStudentId);
+        return parseStudentBalanceSummary(payload, cleanTenantId, cleanStudentId);
     } catch (error: unknown) {
         rethrowNormalizedApiError(error);
     }
@@ -729,7 +900,7 @@ export async function getStudentBalanceSummary(
 /**
  * Lists student balance summaries across the school.
  * Uses API_ENDPOINTS.FINANCE.BALANCES ('/finance/balances').
- * Requires `payments.read` and `students.read`.
+ * Requires both `payments.read` and `students.read`.
  */
 export async function listStudentBalances(
     query: ListStudentBalancesQuery,
@@ -737,10 +908,11 @@ export async function listStudentBalances(
     actor: AuthenticatedUser | null,
     signal?: AbortSignal
 ): Promise<StudentBalanceListResponse> {
-    assertFinanceActorAuthorizedAny(actor, expectedTenantId, [
-        PERMISSIONS.PAYMENTS.READ,
-        PERMISSIONS.STUDENTS.READ,
-    ]);
+    const cleanTenantId = assertFinanceActorAuthorizedAll(
+        actor,
+        expectedTenantId,
+        SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS.STUDENTS
+    );
 
     const params: Record<string, string | number | boolean> = {};
     if (query.page !== undefined) params.page = query.page;
@@ -756,7 +928,9 @@ export async function listStudentBalances(
         const payload = response.data;
 
         if (Array.isArray(payload)) {
-            const items = payload.map((item) => parseStudentBalanceSummary(item));
+            const items = payload.map((item) =>
+                parseStudentBalanceSummary(item, cleanTenantId)
+            );
             return {
                 items,
                 pagination: parsePaginationMeta(
@@ -786,7 +960,7 @@ export async function listStudentBalances(
             );
         }
 
-        const items = rawItems.map((item) => parseStudentBalanceSummary(item));
+        const items = rawItems.map((item) => parseStudentBalanceSummary(item, cleanTenantId));
         return {
             items,
             pagination: parsePaginationMeta(
@@ -947,6 +1121,7 @@ export async function submitPaymentVerification(
         if (isPlainObject(payload.balanceSummary)) {
             balanceSummary = parseStudentBalanceSummary(
                 payload.balanceSummary,
+                cleanTenantId,
                 paymentRecord.studentId
             );
         }
@@ -966,6 +1141,420 @@ export async function submitPaymentVerification(
 }
 
 /**
+ * Retrieves authorized receipt access (temporary HTTPS signed URL or authorized blob)
+ * for a payment record via `GET /finance/payments/:id/receipt`.
+ *
+ * Expected backend contract:
+ * - JSON response: `{ signedUrl | url | downloadUrl | receiptUrl, mimeType?, fileName?, expiresAt?, tenantId?, paymentId?, receipt? }`
+ * - OR authorized binary stream (`image/jpeg`, `image/png`, `image/webp`, `application/pdf`).
+ *
+ * Requires `payments.read` and an active school session matching the payment's tenant.
+ */
+export async function getPaymentReceipt(
+    paymentRecord: PaymentRecord,
+    expectedTenantId: string | null,
+    actor: AuthenticatedUser | null,
+    signal?: AbortSignal
+): Promise<RetrievedPaymentReceipt> {
+    const cleanTenantId = assertFinanceActorAuthorizedAny(actor, expectedTenantId, [
+        PERMISSIONS.PAYMENTS.READ,
+    ]);
+
+    assertMatchingTenantId(paymentRecord.tenantId, cleanTenantId, 'payment record');
+
+    const cleanPaymentId = paymentRecord.id.trim();
+    if (!cleanPaymentId) {
+        throw new ApiError('Payment identifier is required.', 400);
+    }
+
+    if (!paymentRecord.receipt) {
+        throw new ApiError('No receipt metadata is attached to this payment record.', 400);
+    }
+
+    if (paymentRecord.receipt.paymentId !== cleanPaymentId) {
+        throw new ApiError('Security violation: Payment receipt metadata identifier mismatch.', 502);
+    }
+
+    const fallbackFileName = paymentRecord.receipt.fileName || 'payment-receipt';
+
+    try {
+        const response = await apiClient.get<Blob>(
+            API_ENDPOINTS.FINANCE.PAYMENT_RECEIPT(cleanPaymentId),
+            {
+                responseType: 'blob',
+                headers: {
+                    Accept: 'application/json, image/jpeg, image/png, image/webp, application/pdf',
+                },
+                signal,
+            }
+        );
+
+        const headerTenantId = response.headers?.['x-tenant-id'];
+        if (typeof headerTenantId === 'string' && headerTenantId.trim() !== '') {
+            assertMatchingTenantId(headerTenantId.trim(), cleanTenantId, 'payment receipt');
+        }
+
+        const rawHeaderContentType =
+            typeof response.headers?.['content-type'] === 'string'
+                ? response.headers['content-type']
+                : '';
+        const rawBlobType = response.data instanceof Blob ? response.data.type : '';
+        const contentType = (rawHeaderContentType || rawBlobType)
+            .toLowerCase()
+            .split(';')[0]
+            .trim();
+
+        if (DISALLOWED_RECEIPT_MIME_TYPES.has(contentType)) {
+            throw new ApiError(
+                'Security violation: Unsupported or unsafe receipt content type.',
+                502
+            );
+        }
+
+        if (contentType === 'application/json' || contentType === 'application/problem+json') {
+            if (!(response.data instanceof Blob)) {
+                throw new ApiError('Invalid backend receipt retrieval response.', 502);
+            }
+
+            let payload: unknown;
+            try {
+                payload = JSON.parse(await response.data.text());
+            } catch {
+                throw new ApiError('Invalid JSON payload returned by receipt retrieval endpoint.', 502);
+            }
+
+            if (!isPlainObject(payload)) {
+                throw new ApiError('Invalid backend receipt retrieval response.', 502);
+            }
+            assertNoExposedReceiptStorageFields(payload, 'Payment receipt retrieval');
+
+            const nestedReceipt = isPlainObject(payload.receipt) ? payload.receipt : null;
+            if (nestedReceipt) {
+                assertNoExposedReceiptStorageFields(nestedReceipt, 'Payment receipt retrieval');
+            }
+
+            if (payload.tenantId !== undefined) {
+                const responseTenantId = parseRequiredString(
+                    payload.tenantId,
+                    'receipt.tenantId'
+                );
+                assertMatchingTenantId(responseTenantId, cleanTenantId, 'payment receipt');
+            }
+            if (nestedReceipt && nestedReceipt.tenantId !== undefined) {
+                const nestedTenantId = parseRequiredString(
+                    nestedReceipt.tenantId,
+                    'receipt.tenantId'
+                );
+                assertMatchingTenantId(nestedTenantId, cleanTenantId, 'payment receipt');
+            }
+
+            if (payload.paymentId !== undefined) {
+                const responsePaymentId = parseRequiredString(
+                    payload.paymentId,
+                    'receipt.paymentId'
+                );
+                if (responsePaymentId !== cleanPaymentId) {
+                    throw new ApiError(
+                        'Security violation: Returned receipt payment ID mismatch.',
+                        502
+                    );
+                }
+            }
+            if (nestedReceipt && nestedReceipt.paymentId !== undefined) {
+                const nestedPaymentId = parseRequiredString(
+                    nestedReceipt.paymentId,
+                    'receipt.paymentId'
+                );
+                if (nestedPaymentId !== cleanPaymentId) {
+                    throw new ApiError(
+                        'Security violation: Returned receipt payment ID mismatch.',
+                        502
+                    );
+                }
+            }
+
+            const rawSignedUrl =
+                payload.signedUrl ??
+                payload.url ??
+                payload.downloadUrl ??
+                payload.receiptUrl ??
+                (nestedReceipt
+                    ? nestedReceipt.signedUrl ??
+                      nestedReceipt.url ??
+                      nestedReceipt.downloadUrl ??
+                      nestedReceipt.receiptUrl
+                    : undefined);
+
+            const signedUrl = sanitizeSignedReceiptUrl(rawSignedUrl);
+
+            const rawMime =
+                nestedReceipt?.mimeType ??
+                payload.mimeType ??
+                paymentRecord.receipt.mimeType;
+            const normalizedMime =
+                typeof rawMime === 'string' ? rawMime.toLowerCase().trim() : '';
+
+            if (!isSupportedReceiptMimeType(normalizedMime)) {
+                throw new ApiError(
+                    'Security violation: Receipt media type is unsupported or unsafe.',
+                    502
+                );
+            }
+
+            const expiresAt = parseOptionalNullableString(
+                payload.expiresAt ?? nestedReceipt?.expiresAt,
+                'receipt.expiresAt'
+            );
+
+            if (expiresAt) {
+                const expiresMs = Date.parse(expiresAt);
+                if (!Number.isNaN(expiresMs) && expiresMs <= Date.now()) {
+                    throw new ApiError(
+                        'The temporary receipt access link has expired. Retry to request a fresh link.',
+                        410
+                    );
+                }
+            }
+
+            const rawFileName =
+                nestedReceipt?.fileName ?? payload.fileName ?? fallbackFileName;
+            const fileName =
+                typeof rawFileName === 'string' && rawFileName.trim() !== ''
+                    ? rawFileName.trim()
+                    : fallbackFileName;
+
+            return {
+                kind: 'signed-url',
+                url: signedUrl,
+                mimeType: normalizedMime,
+                fileName,
+                expiresAt: expiresAt ?? null,
+            };
+        }
+
+        if (!(response.data instanceof Blob) || response.data.size <= 0) {
+            throw new ApiError('Backend returned an empty or invalid receipt file.', 502);
+        }
+
+        if (response.data.size > FINANCE_LIMITS.RECEIPT_MAX_BYTES) {
+            throw new ApiError('Retrieved receipt file exceeds the maximum supported size.', 502);
+        }
+
+        let resolvedMime: ReceiptMimeType;
+        if (isSupportedReceiptMimeType(contentType)) {
+            resolvedMime = contentType;
+        } else if (
+            (contentType === '' || contentType === 'application/octet-stream') &&
+            isSupportedReceiptMimeType(paymentRecord.receipt.mimeType.toLowerCase().trim())
+        ) {
+            resolvedMime = paymentRecord.receipt.mimeType.toLowerCase().trim() as ReceiptMimeType;
+        } else {
+            throw new ApiError(
+                'Security violation: Unsupported or unsafe receipt file type returned by backend.',
+                502
+            );
+        }
+
+        const safeBlob =
+            response.data.type === resolvedMime
+                ? response.data
+                : new Blob([response.data], { type: resolvedMime });
+
+        return {
+            kind: 'blob',
+            blob: safeBlob,
+            mimeType: resolvedMime,
+            fileName: fallbackFileName,
+        };
+    } catch (error: unknown) {
+        if (axios.isAxiosError(error) && error.response?.data instanceof Blob) {
+            try {
+                const errorText = await error.response.data.text();
+                if (errorText && errorText.length < 4096) {
+                    const parsedError: unknown = JSON.parse(errorText);
+                    if (isPlainObject(parsedError)) {
+                        const message =
+                            typeof parsedError.message === 'string' &&
+                            parsedError.message.trim() !== ''
+                                ? parsedError.message.trim()
+                                : typeof parsedError.error === 'string' &&
+                                    parsedError.error.trim() !== ''
+                                  ? parsedError.error.trim()
+                                  : `Request failed with status ${error.response.status}`;
+                        throw new ApiError(message, error.response.status);
+                    }
+                }
+            } catch (nestedError: unknown) {
+                if (nestedError instanceof ApiError) {
+                    throw nestedError;
+                }
+            }
+        }
+        rethrowNormalizedApiError(error);
+    }
+}
+
+/**
+ * Creates a new student payment record in `PENDING_VERIFICATION` status.
+ * Requires `payments.create` and a verified school session matching `expectedTenantId`.
+ * Rejects responses where backend auto-verifies or mismatches tenant/student identity.
+ */
+export async function createPayment(
+    requestPayload: CreatePaymentRequest,
+    expectedTenantId: string | null,
+    actor: AuthenticatedUser | null
+): Promise<CreatePaymentResponse> {
+    const cleanTenantId = assertFinanceActorAuthorizedAny(actor, expectedTenantId, [
+        PERMISSIONS.PAYMENTS.CREATE,
+    ]);
+
+    const cleanStudentId =
+        typeof requestPayload.studentId === 'string' ? requestPayload.studentId.trim() : '';
+    if (!cleanStudentId) {
+        throw new ApiError('Student identifier is required.', 400);
+    }
+
+    if (
+        typeof requestPayload.amount !== 'number' ||
+        !Number.isFinite(requestPayload.amount)
+    ) {
+        throw new ApiError('Payment amount must be a valid finite number.', 400);
+    }
+
+    const amountMinor = toMinorUnits(requestPayload.amount);
+    const minMinor = toMinorUnits(FINANCE_LIMITS.AMOUNT_MIN);
+    const maxMinor = toMinorUnits(FINANCE_LIMITS.AMOUNT_MAX);
+    if (amountMinor < minMinor) {
+        throw new ApiError(
+            `Payment amount must be greater than zero (at least ${FINANCE_LIMITS.AMOUNT_MIN.toFixed(
+                2
+            )}).`,
+            400
+        );
+    }
+    if (amountMinor > maxMinor) {
+        throw new ApiError(
+            `Payment amount cannot exceed ${FINANCE_LIMITS.AMOUNT_MAX.toLocaleString('en-US')}.`,
+            400
+        );
+    }
+
+    if (!isPaymentMethod(requestPayload.paymentMethod)) {
+        throw new ApiError('Invalid payment method selected.', 400);
+    }
+
+    const cleanPaymentDate =
+        typeof requestPayload.paymentDate === 'string' ? requestPayload.paymentDate.trim() : '';
+    if (!isValidPaymentCalendarDate(cleanPaymentDate)) {
+        throw new ApiError('Valid payment date in YYYY-MM-DD format is required.', 400);
+    }
+
+    const cleanFeeAssignmentId =
+        typeof requestPayload.feeAssignmentId === 'string' &&
+        requestPayload.feeAssignmentId.trim() !== ''
+            ? requestPayload.feeAssignmentId.trim()
+            : null;
+
+    const cleanReference =
+        typeof requestPayload.transactionReference === 'string'
+            ? requestPayload.transactionReference.trim()
+            : '';
+    if (cleanReference.length > FINANCE_LIMITS.REFERENCE_MAX) {
+        throw new ApiError(
+            `Transaction reference must be ${FINANCE_LIMITS.REFERENCE_MAX} characters or fewer.`,
+            400
+        );
+    }
+
+    const cleanNotes =
+        typeof requestPayload.notes === 'string' ? requestPayload.notes.trim() : '';
+    if (cleanNotes.length > FINANCE_LIMITS.PAYMENT_NOTE_MAX) {
+        throw new ApiError(
+            `Payment notes must be ${FINANCE_LIMITS.PAYMENT_NOTE_MAX} characters or fewer.`,
+            400
+        );
+    }
+
+    const cleanCurrency =
+        typeof requestPayload.currency === 'string' && requestPayload.currency.trim() !== ''
+            ? requestPayload.currency.trim().toUpperCase()
+            : 'ETB';
+
+    const dto: CreatePaymentRequest = {
+        studentId: cleanStudentId,
+        feeAssignmentId: cleanFeeAssignmentId,
+        amount: fromMinorUnits(amountMinor),
+        currency: cleanCurrency,
+        paymentMethod: requestPayload.paymentMethod,
+        paymentDate: cleanPaymentDate,
+        transactionReference: cleanReference || null,
+        notes: cleanNotes || null,
+    };
+
+    try {
+        const response = await apiClient.post<unknown>(API_ENDPOINTS.FINANCE.PAYMENTS, dto);
+        const payload = response.data;
+        if (!isPlainObject(payload)) {
+            throw new ApiError('Invalid backend payment creation response.', 502);
+        }
+        assertNoExposedSensitiveFields(payload, 'Payment creation');
+
+        const rawPayment = isPlainObject(payload.payment)
+            ? payload.payment
+            : isPlainObject(payload.data)
+              ? payload.data
+              : payload;
+
+        const createdPayment = parsePaymentRecord(rawPayment, cleanTenantId);
+        if (createdPayment.studentId !== cleanStudentId) {
+            throw new ApiError('Security violation: Created payment student ID mismatch.', 502);
+        }
+
+        if (createdPayment.status !== 'PENDING_VERIFICATION') {
+            throw new ApiError(
+                'Contract violation: Newly created payments requiring verification must enter PENDING_VERIFICATION status and must not be marked VERIFIED automatically.',
+                502
+            );
+        }
+
+        if (
+            cleanFeeAssignmentId &&
+            createdPayment.feeAssignmentId &&
+            createdPayment.feeAssignmentId !== cleanFeeAssignmentId
+        ) {
+            throw new ApiError(
+                'Security violation: Created payment fee assignment ID mismatch.',
+                502
+            );
+        }
+
+        let balanceSummary: StudentBalanceSummary | null = null;
+        const rawBalance = isPlainObject(payload.balanceSummary)
+            ? payload.balanceSummary
+            : isPlainObject(payload.balance)
+              ? payload.balance
+              : null;
+        if (rawBalance) {
+            balanceSummary = parseStudentBalanceSummary(
+                rawBalance,
+                cleanTenantId,
+                cleanStudentId
+            );
+        }
+
+        return {
+            payment: createdPayment,
+            balanceSummary,
+            message:
+                extractMessage(payload) ??
+                'Payment recorded with status PENDING_VERIFICATION. It will reduce the student balance once verified.',
+        };
+    } catch (error: unknown) {
+        rethrowNormalizedApiError(error);
+    }
+}
+
+/**
  * Uploads receipt evidence for a payment record.
  * Validates file safety, extension, and size limits before sending.
  * Requires `payments.create`.
@@ -977,7 +1566,7 @@ export async function uploadPaymentReceipt(
     actor: AuthenticatedUser | null,
     onProgress?: (progressEvent: AxiosProgressEvent) => void
 ): Promise<PaymentReceipt> {
-    assertFinanceActorAuthorizedAny(actor, expectedTenantId, [
+    const cleanTenantId = assertFinanceActorAuthorizedAny(actor, expectedTenantId, [
         PERMISSIONS.PAYMENTS.CREATE,
     ]);
 
@@ -1002,14 +1591,50 @@ export async function uploadPaymentReceipt(
         if (!isPlainObject(response)) {
             throw new ApiError('Invalid backend receipt upload response.', 502);
         }
-        assertNoExposedSensitiveFields(response, 'Receipt upload');
+        assertNoExposedReceiptStorageFields(response, 'Receipt upload');
 
-        const parsed = parsePaymentReceipt(
-            isPlainObject(response.receipt) ? response.receipt : response
-        );
+        if (response.tenantId !== undefined && response.tenantId !== null) {
+            const responseTenantId = parseRequiredString(response.tenantId, 'receipt.tenantId');
+            assertMatchingTenantId(responseTenantId, cleanTenantId, 'uploaded receipt');
+        }
+
+        const receiptCandidate = isPlainObject(response.receipt)
+            ? response.receipt
+            : isPlainObject(response.data)
+              ? response.data
+              : response;
+
+        if (isPlainObject(receiptCandidate)) {
+            assertNoExposedReceiptStorageFields(receiptCandidate, 'Receipt upload metadata');
+            if (receiptCandidate.tenantId !== undefined && receiptCandidate.tenantId !== null) {
+                const candidateTenantId = parseRequiredString(
+                    receiptCandidate.tenantId,
+                    'receipt.tenantId'
+                );
+                assertMatchingTenantId(candidateTenantId, cleanTenantId, 'uploaded receipt');
+            }
+        }
+
+        const parsed = parsePaymentReceipt(receiptCandidate);
         if (!parsed) {
             throw new ApiError('Failed to parse uploaded receipt metadata.', 502);
         }
+
+        if (parsed.paymentId !== cleanPaymentId) {
+            throw new ApiError('Security violation: Uploaded receipt payment ID mismatch.', 502);
+        }
+
+        if (!isSupportedReceiptMimeType(parsed.mimeType)) {
+            throw new ApiError(
+                'Security violation: Unsupported or unsafe receipt MIME type returned after upload.',
+                502
+            );
+        }
+
+        if (parsed.fileSizeBytes <= 0 || parsed.fileSizeBytes > FINANCE_LIMITS.RECEIPT_MAX_BYTES) {
+            throw new ApiError('Invalid uploaded receipt file size metadata.', 502);
+        }
+
         return parsed;
     } catch (error: unknown) {
         rethrowNormalizedApiError(error);
@@ -1031,7 +1656,9 @@ export async function getFinancialReportSummary(
     signal?: AbortSignal,
     queryParams?: FinancialReportQueryParams
 ): Promise<FinancialReportSummary> {
-    assertFinanceActorAuthorizedAny(actor, expectedTenantId, [PERMISSIONS.REPORTS.READ]);
+    const cleanTenantId = assertFinanceActorAuthorizedAny(actor, expectedTenantId, [
+        PERMISSIONS.REPORTS.READ,
+    ]);
 
     const params: Record<string, string> = {};
     if (queryParams?.startDate && queryParams.startDate.trim() !== '') {
@@ -1051,6 +1678,9 @@ export async function getFinancialReportSummary(
             throw new ApiError('Invalid backend financial report response.', 502);
         }
         assertNoExposedSensitiveFields(payload, 'Financial report');
+
+        const tenantId = parseRequiredString(payload.tenantId, 'report.tenantId');
+        assertMatchingTenantId(tenantId, cleanTenantId, 'financial report');
 
         const collectionsByMethod: Record<PaymentMethod, number> = {
             TELEBIRR: 0,
@@ -1072,6 +1702,7 @@ export async function getFinancialReportSummary(
         }
 
         return {
+            tenantId,
             currency: parseRequiredString(payload.currency ?? 'ETB', 'report.currency'),
             totalCollectedVerified: parseNonNegativeNumber(
                 payload.totalCollectedVerified ?? 0,

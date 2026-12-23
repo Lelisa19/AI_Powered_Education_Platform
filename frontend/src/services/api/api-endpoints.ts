@@ -201,14 +201,79 @@ export const API_ENDPOINTS = {
             `/finance/invoices/${encodeURIComponent(invoiceId)}`,
         REPORTS_SUMMARY: '/finance/reports/summary',
     },
+    TEACHER: {
+        ASSIGNMENTS: '/teacher/assignments',
+        ASSIGNMENT_BY_ID: (assignmentId: string) =>
+            `/teacher/assignments/${encodeURIComponent(assignmentId)}`,
+        ASSIGNMENT_ROSTER: (assignmentId: string) =>
+            `/teacher/assignments/${encodeURIComponent(assignmentId)}/students`,
+    },
     LMS: {
         ASSIGNMENTS: '/lms/assignments',
         ASSIGNMENT_BY_ID: (id: string) => `/lms/assignments/${encodeURIComponent(id)}`,
+        ASSIGNMENT_SUBMISSIONS: (assignmentId: string) =>
+            `/lms/assignments/${encodeURIComponent(assignmentId)}/submissions`,
+        ASSIGNMENT_SUBMISSION_GRADE: (assignmentId: string, submissionId: string) =>
+            `/lms/assignments/${encodeURIComponent(
+                assignmentId
+            )}/submissions/${encodeURIComponent(submissionId)}/grade`,
+        // Proposed LMS Teacher Assessments endpoints (awaiting backend implementation)
+        ASSESSMENT_OFFERINGS: '/lms/assessments/offerings',
         ASSESSMENTS: '/lms/assessments',
+        ASSESSMENT_BY_ID: (assessmentId: string) =>
+            `/lms/assessments/${encodeURIComponent(assessmentId)}`,
+        ASSESSMENT_PUBLISH_RESULTS: (assessmentId: string) =>
+            `/lms/assessments/${encodeURIComponent(assessmentId)}/publish-results`,
+        ASSESSMENT_GRADES: (assessmentId: string) =>
+            `/lms/assessments/${encodeURIComponent(assessmentId)}/grades`,
+        ASSESSMENT_GRADE_HISTORY: (assessmentId: string) =>
+            `/lms/assessments/${encodeURIComponent(assessmentId)}/grade-history`,
         ATTENDANCE: '/lms/attendance',
+        ATTENDANCE_OFFERINGS: '/lms/attendance/offerings',
+        ATTENDANCE_BY_ID: (sessionId: string) =>
+            `/lms/attendance/${encodeURIComponent(sessionId)}`,
+        ATTENDANCE_HISTORY: '/lms/attendance/history',
+        // Proposed LMS Teacher Announcements endpoints (awaiting backend implementation)
+        ANNOUNCEMENT_OFFERINGS: '/lms/announcements/offerings',
+        ANNOUNCEMENTS: '/lms/announcements',
+        ANNOUNCEMENT_BY_ID: (announcementId: string) =>
+            `/lms/announcements/${encodeURIComponent(announcementId)}`,
+        ANNOUNCEMENT_PUBLISH: (announcementId: string) =>
+            `/lms/announcements/${encodeURIComponent(announcementId)}/publish`,
+        ANNOUNCEMENT_ARCHIVE: (announcementId: string) =>
+            `/lms/announcements/${encodeURIComponent(announcementId)}/archive`,
     },
     NOTIFICATIONS: {
         BASE: '/notifications',
         READ: (id: string) => `/notifications/${encodeURIComponent(id)}/read`,
-    }
+    },
+    // Proposed Student Portal self-scoped endpoints (Step 7.10; awaiting backend implementation).
+    // Server derives studentId and tenantId strictly from authenticated session; excludes receipt submission,
+    // verification/rejection, admin student-management URLs, and teacher-owned LMS URLs.
+    STUDENT: {
+        DASHBOARD: '/student/dashboard',
+        PROFILE: '/student/profile',
+        ENROLLMENTS: '/student/enrollments',
+        ENROLLMENT_HISTORY: (enrollmentId: string) =>
+            `/student/enrollments/${encodeURIComponent(enrollmentId)}/history`,
+        COURSES: '/student/courses',
+        COURSE_BY_ID: (offeringId: string) =>
+            `/student/courses/${encodeURIComponent(offeringId)}`,
+        ANNOUNCEMENTS: '/student/announcements',
+        ANNOUNCEMENT_BY_ID: (announcementId: string) =>
+            `/student/announcements/${encodeURIComponent(announcementId)}`,
+        ASSIGNMENTS: '/student/assignments',
+        ASSIGNMENT_BY_ID: (assignmentId: string) =>
+            `/student/assignments/${encodeURIComponent(assignmentId)}`,
+        ASSIGNMENT_SUBMISSION: (assignmentId: string) =>
+            `/student/assignments/${encodeURIComponent(assignmentId)}/submission`,
+        ASSIGNMENT_SUBMISSIONS: (assignmentId: string) =>
+            `/student/assignments/${encodeURIComponent(assignmentId)}/submissions`,
+        ASSESSMENTS: '/student/assessments',
+        ASSESSMENT_BY_ID: (assessmentId: string) =>
+            `/student/assessments/${encodeURIComponent(assessmentId)}`,
+        ATTENDANCE: '/student/attendance',
+        FINANCE_OVERVIEW: '/student/finance/overview',
+        FINANCE_PAYMENTS: '/student/finance/payments',
+    },
 } as const;

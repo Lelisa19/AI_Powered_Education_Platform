@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTenantContext } from '../../../app/providers/TenantProvider';
 import { useTheme } from '../../../app/providers/ThemeProvider';
+import { useAuth } from '../../../hooks/useAuth';
 import { ApiError } from '../../../services/api/api-error';
+import {
+    deriveSchoolOwnerKey,
+    deriveVerifiedSchoolOwnerIdentity,
+    shouldCommitScopedOwnerResponse,
+} from '../../../utils/school-owner-scope';
 import { getSchoolProfile } from '../../school-admin/services/school-profile-service';
 import type { SchoolProfile } from '../../school-admin/types/school-profile.types';
 import {
@@ -54,6 +60,63 @@ type ScalarWebsiteFormField =
     | 'aboutMission'
     | 'featuredProgramsHeading';
 
+/**
+ * Owner-scoped CMS stream state. `ownerKey` records which verified tenant/user
+ * (and permission scope) the stored payload belongs to, so a stale payload can
+ * never be surfaced once the active owner changes.
+ */
+interface ScopedCmsStreamState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    savedState: SchoolWebsiteCmsState | null;
+    draftForm: WebsiteCmsFormValues | null;
+    validationErrors: WebsiteCmsValidationErrors;
+    error: WebsiteCmsErrorState | null;
+}
+
+interface ScopedCanonicalProfileState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    profile: SchoolProfile | null;
+}
+
+/**
+ * Owner-scoped mutation/transient feedback state, kept alongside the stream
+ * owner so a mutation result can never leak into another owner's view.
+ */
+interface ScopedCmsActionState {
+    ownerKey: string | null;
+    error: WebsiteCmsErrorState | null;
+    notice: string | null;
+    isSavingDraft: boolean;
+    isPublishing: boolean;
+}
+
+const EMPTY_VALIDATION_ERRORS: WebsiteCmsValidationErrors = {};
+
+const EMPTY_CMS_STREAM_STATE: ScopedCmsStreamState = {
+    ownerKey: null,
+    requestKey: null,
+    savedState: null,
+    draftForm: null,
+    validationErrors: EMPTY_VALIDATION_ERRORS,
+    error: null,
+};
+
+const EMPTY_CANONICAL_PROFILE_STATE: ScopedCanonicalProfileState = {
+    ownerKey: null,
+    requestKey: null,
+    profile: null,
+};
+
+const EMPTY_CMS_ACTION_STATE: ScopedCmsActionState = {
+    ownerKey: null,
+    error: null,
+    notice: null,
+    isSavingDraft: false,
+    isPublishing: false,
+};
+
 export function useSchoolWebsiteCms(options: {
     tenantId: string | null;
     enabled: boolean;
@@ -62,87 +125,276 @@ export function useSchoolWebsiteCms(options: {
     canReadSchoolProfile: boolean;
 }) {
     const { tenantId, enabled, canUpdate, canPublish, canReadSchoolProfile } = options;
-    const { schoolName: tenantSchoolName, schoolLogoUrl, schoolFaviconUrl, hostname } =
-        useTenantContext();
+    const { user } = useAuth();
+    const {
+        classification,
+        schoolName: tenantSchoolName,
+        schoolLogoUrl,
+        schoolFaviconUrl,
+        hostname,
+    } = useTenantContext();
     const { schoolTheme } = useTheme();
 
+    const identity = useMemo(
+        () => deriveVerifiedSchoolOwnerIdentity(user, tenantId, classification),
+        [user, tenantId, classification]
+    );
+    const verifiedTenantId = identity?.tenantId ?? null;
+
+    // Permission-scoped owner keys. A revoked permission (or a tenant/user
+    // change) deterministically changes or drops the owner key and hides prior data.
+    const cmsOwnerKey = deriveSchoolOwnerKey(identity, enabled, 'website.cms');
+    const canonicalProfileOwnerKey = deriveSchoolOwnerKey(
+        identity,
+        enabled && canReadSchoolProfile,
+        'website.canonical-profile'
+    );
+
     const [reloadCounter, setReloadCounter] = useState(0);
-    const [savedState, setSavedState] = useState<SchoolWebsiteCmsState | null>(null);
-    const [draftForm, setDraftForm] = useState<WebsiteCmsFormValues | null>(null);
-    const [validationErrors, setValidationErrors] = useState<WebsiteCmsValidationErrors>({});
-    const [canonicalProfile, setCanonicalProfile] = useState<SchoolProfile | null>(null);
+    const [cmsState, setCmsState] = useState<ScopedCmsStreamState>(EMPTY_CMS_STREAM_STATE);
+    const [canonicalProfileState, setCanonicalProfileState] =
+        useState<ScopedCanonicalProfileState>(EMPTY_CANONICAL_PROFILE_STATE);
+    const [actionState, setActionState] = useState<ScopedCmsActionState>(EMPTY_CMS_ACTION_STATE);
 
-    const [loadError, setLoadError] = useState<WebsiteCmsErrorState | null>(null);
-    const [settledLoadKey, setSettledLoadKey] = useState<string | null>(null);
+    // Independent stream version references — one per stream so a request on one
+    // stream never invalidates the other.
+    const cmsVersionRef = useRef(0);
+    const canonicalProfileVersionRef = useRef(0);
+    const activeCmsOwnerRef = useRef<string | null>(cmsOwnerKey);
+    const activeCanonicalProfileOwnerRef = useRef<string | null>(canonicalProfileOwnerKey);
 
-    const [isSavingDraft, setIsSavingDraft] = useState(false);
-    const [isPublishing, setIsPublishing] = useState(false);
-    const [actionError, setActionError] = useState<WebsiteCmsErrorState | null>(null);
-    const [actionNotice, setActionNotice] = useState<string | null>(null);
-
-    const requestVersionRef = useRef(0);
-    const isSavingDraftRef = useRef(false);
-    const isPublishingRef = useRef(false);
+    const inFlightActionOwnerRef = useRef<string | null>(null);
     const programIdCounterRef = useRef(0);
 
-    const activeLoadKey = enabled && tenantId ? `${tenantId}:${reloadCounter}` : null;
+    const cmsRequestKey = cmsOwnerKey ? `${cmsOwnerKey}|${reloadCounter}` : null;
+    const canonicalProfileRequestKey = canonicalProfileOwnerKey
+        ? `${canonicalProfileOwnerKey}|${reloadCounter}`
+        : null;
+
+    // Track the active owner key synchronously on the next commit and invalidate
+    // any in-flight request for the previous owner when it changes.
+    useEffect(() => {
+        activeCmsOwnerRef.current = cmsOwnerKey;
+        const leavingOwnerKey = cmsOwnerKey;
+        return () => {
+            if (activeCmsOwnerRef.current === leavingOwnerKey) {
+                activeCmsOwnerRef.current = null;
+            }
+            cmsVersionRef.current += 1;
+            if (inFlightActionOwnerRef.current === leavingOwnerKey) {
+                inFlightActionOwnerRef.current = null;
+            }
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setCmsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_CMS_STREAM_STATE : prev
+                    );
+                    setActionState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_CMS_ACTION_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [cmsOwnerKey]);
 
     useEffect(() => {
-        if (!activeLoadKey || !tenantId) {
+        activeCanonicalProfileOwnerRef.current = canonicalProfileOwnerKey;
+        const leavingOwnerKey = canonicalProfileOwnerKey;
+        return () => {
+            if (activeCanonicalProfileOwnerRef.current === leavingOwnerKey) {
+                activeCanonicalProfileOwnerRef.current = null;
+            }
+            canonicalProfileVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setCanonicalProfileState((prev) =>
+                        prev.ownerKey === leavingOwnerKey
+                            ? EMPTY_CANONICAL_PROFILE_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [canonicalProfileOwnerKey]);
+
+    // Fetch CMS state (owner-scoped stream)
+    useEffect(() => {
+        if (!cmsRequestKey || !cmsOwnerKey || !verifiedTenantId) {
             return;
         }
 
         const controller = new AbortController();
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = cmsOwnerKey;
+        const capturedRequest = cmsRequestKey;
+        const currentVersion = ++cmsVersionRef.current;
 
-        getSchoolWebsiteCmsState(tenantId, controller.signal)
+        getSchoolWebsiteCmsState(verifiedTenantId, controller.signal)
             .then((state) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setSavedState(state);
-                setDraftForm(toWebsiteCmsFormValues(state.draft));
-                setValidationErrors({});
-                setLoadError(null);
-                setActionError(null);
-                setSettledLoadKey(activeLoadKey);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeCmsOwnerRef.current,
+                        capturedOwner,
+                        cmsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+
+                setCmsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    savedState: state,
+                    draftForm: toWebsiteCmsFormValues(state.draft),
+                    validationErrors: EMPTY_VALIDATION_ERRORS,
+                    error: null,
+                });
+                setActionState((prev) =>
+                    prev.ownerKey === capturedOwner
+                        ? { ...prev, error: null }
+                        : {
+                              ownerKey: capturedOwner,
+                              error: null,
+                              notice: null,
+                              isSavingDraft: false,
+                              isPublishing: false,
+                          }
+                );
             })
             .catch((error: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
+                // Cancellation (owner change / request key change / unmount) must
+                // never be treated as a genuine failure nor clear the currently
+                // displayed (valid) state for the active owner.
+                if (
+                    controller.signal.aborted ||
+                    (error instanceof ApiError && error.isCancellation) ||
+                    (error as { name?: string })?.name === 'AbortError'
+                ) {
+                    return;
+                }
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeCmsOwnerRef.current,
+                        capturedOwner,
+                        cmsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
 
-                setSavedState(null);
-                setDraftForm(null);
-                setValidationErrors({});
-                setLoadError({
-                    isBackendUnavailable: isWebsiteCmsBackendUnavailableError(error),
-                    message:
-                        error instanceof Error && error.message
-                            ? error.message
-                            : 'Unable to load school website configuration.',
+                setCmsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    savedState: null,
+                    draftForm: null,
+                    validationErrors: EMPTY_VALIDATION_ERRORS,
+                    error: {
+                        isBackendUnavailable: isWebsiteCmsBackendUnavailableError(error),
+                        message:
+                            error instanceof Error && error.message
+                                ? error.message
+                                : 'Unable to load school website configuration.',
+                    },
                 });
-                setSettledLoadKey(activeLoadKey);
             });
-
-        if (canReadSchoolProfile) {
-            getSchoolProfile(tenantId, controller.signal)
-                .then((response) => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    setCanonicalProfile(response.profile);
-                })
-                .catch(() => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    setCanonicalProfile(null);
-                });
-        }
 
         return () => {
             controller.abort();
         };
-    }, [activeLoadKey, tenantId, canReadSchoolProfile]);
+    }, [cmsRequestKey, cmsOwnerKey, verifiedTenantId]);
 
-    const effectiveSavedState = enabled ? savedState : null;
-    const effectiveDraftForm = enabled ? draftForm : null;
+    // Fetch canonical school profile (independent owner-scoped stream)
+    useEffect(() => {
+        if (!canonicalProfileRequestKey || !canonicalProfileOwnerKey || !verifiedTenantId) {
+            return;
+        }
 
-    const isLoading = Boolean(activeLoadKey) && settledLoadKey !== activeLoadKey;
+        const controller = new AbortController();
+        const capturedOwner = canonicalProfileOwnerKey;
+        const capturedRequest = canonicalProfileRequestKey;
+        const currentVersion = ++canonicalProfileVersionRef.current;
+
+        getSchoolProfile(verifiedTenantId, controller.signal)
+            .then((response) => {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeCanonicalProfileOwnerRef.current,
+                        capturedOwner,
+                        canonicalProfileVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setCanonicalProfileState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    profile: response.profile,
+                });
+            })
+            .catch((error: unknown) => {
+                // Cancellation must not clear valid current-owner state; only a
+                // genuine failure clears the canonical profile.
+                if (
+                    controller.signal.aborted ||
+                    (error instanceof ApiError && error.isCancellation) ||
+                    (error as { name?: string })?.name === 'AbortError'
+                ) {
+                    return;
+                }
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeCanonicalProfileOwnerRef.current,
+                        capturedOwner,
+                        canonicalProfileVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setCanonicalProfileState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    profile: null,
+                });
+            });
+
+        return () => {
+            controller.abort();
+        };
+    }, [canonicalProfileRequestKey, canonicalProfileOwnerKey, verifiedTenantId]);
+
+    // Synchronous return-value gating: only surface a value that is owned by the
+    // active owner key, so no stale render can expose a previous owner's data.
+    const isCmsOwned = Boolean(cmsOwnerKey) && cmsState.ownerKey === cmsOwnerKey;
+    const isCanonicalProfileOwned =
+        Boolean(canonicalProfileOwnerKey) &&
+        canonicalProfileState.ownerKey === canonicalProfileOwnerKey;
+    const isActionOwned = Boolean(cmsOwnerKey) && actionState.ownerKey === cmsOwnerKey;
+
+    const effectiveSavedState = isCmsOwned ? cmsState.savedState : null;
+    const effectiveDraftForm = isCmsOwned ? cmsState.draftForm : null;
+    const effectiveValidationErrors = isCmsOwned
+        ? cmsState.validationErrors
+        : EMPTY_VALIDATION_ERRORS;
+    const effectiveCanonicalProfile = isCanonicalProfileOwned
+        ? canonicalProfileState.profile
+        : null;
+
+    const isLoading =
+        Boolean(cmsRequestKey) &&
+        !(isCmsOwned && cmsState.requestKey === cmsRequestKey);
+
+    const isSavingDraft = isActionOwned ? actionState.isSavingDraft : false;
+    const isPublishing = isActionOwned ? actionState.isPublishing : false;
+    const actionError = isActionOwned ? actionState.error : null;
+    const actionNotice = isActionOwned ? actionState.notice : null;
+    const loadError = isCmsOwned ? cmsState.error : null;
 
     const hasUnsavedChanges = useMemo(() => {
         if (!effectiveSavedState || !effectiveDraftForm) return false;
@@ -150,17 +402,13 @@ export function useSchoolWebsiteCms(options: {
     }, [effectiveDraftForm, effectiveSavedState]);
 
     const sectionUnsavedMap = useMemo(
-        () =>
-            getSectionUnsavedChangesMap(
-                effectiveDraftForm,
-                effectiveSavedState?.draft ?? null
-            ),
+        () => getSectionUnsavedChangesMap(effectiveDraftForm, effectiveSavedState?.draft ?? null),
         [effectiveDraftForm, effectiveSavedState]
     );
 
     const sectionErrorCounts = useMemo(
-        () => getSectionErrorCounts(validationErrors),
-        [validationErrors]
+        () => getSectionErrorCounts(effectiveValidationErrors),
+        [effectiveValidationErrors]
     );
 
     useEffect(() => {
@@ -182,7 +430,7 @@ export function useSchoolWebsiteCms(options: {
 
         const snapshot = effectiveSavedState?.canonicalPreview;
         const resolvedSchoolName =
-            canonicalProfile?.identity.name ||
+            effectiveCanonicalProfile?.identity.name ||
             schoolTheme.schoolName ||
             snapshot?.identity?.name ||
             tenantSchoolName ||
@@ -200,17 +448,17 @@ export function useSchoolWebsiteCms(options: {
             secondaryColor:
                 schoolTheme.secondaryColor || snapshot?.branding?.secondaryColor || '#3B82F6',
             contact: {
-                email: canonicalProfile?.contact.email ?? snapshot?.contact?.email,
-                phone: canonicalProfile?.contact.phone ?? snapshot?.contact?.phone,
-                address: canonicalProfile?.contact.address ?? snapshot?.contact?.address,
-                city: canonicalProfile?.contact.city ?? snapshot?.contact?.city,
-                country: canonicalProfile?.contact.country ?? snapshot?.contact?.country,
+                email: effectiveCanonicalProfile?.contact.email ?? snapshot?.contact?.email,
+                phone: effectiveCanonicalProfile?.contact.phone ?? snapshot?.contact?.phone,
+                address: effectiveCanonicalProfile?.contact.address ?? snapshot?.contact?.address,
+                city: effectiveCanonicalProfile?.contact.city ?? snapshot?.contact?.city,
+                country: effectiveCanonicalProfile?.contact.country ?? snapshot?.contact?.country,
             },
         });
     }, [
         effectiveDraftForm,
         effectiveSavedState,
-        canonicalProfile,
+        effectiveCanonicalProfile,
         schoolTheme,
         tenantSchoolName,
         schoolLogoUrl,
@@ -219,36 +467,50 @@ export function useSchoolWebsiteCms(options: {
     ]);
 
     const clearTransientFeedback = useCallback(() => {
-        setActionError(null);
-        setActionNotice(null);
+        setActionState((prev) =>
+            activeCmsOwnerRef.current && prev.ownerKey === activeCmsOwnerRef.current
+                ? { ...prev, error: null, notice: null }
+                : prev
+        );
     }, []);
 
     const updateScalarField = useCallback(
         (field: ScalarWebsiteFormField, value: string) => {
-            if (!enabled || !canUpdate) return;
+            if (!enabled || !canUpdate || !isCmsOwned) return;
             clearTransientFeedback();
-            setDraftForm((prev) => (prev ? { ...prev, [field]: value } : prev));
-            setValidationErrors((prev) =>
-                prev[field] ? { ...prev, [field]: undefined } : prev
-            );
+            setCmsState((prev) => {
+                if (prev.ownerKey !== cmsOwnerKey) return prev;
+                const nextDraft = prev.draftForm
+                    ? { ...prev.draftForm, [field]: value }
+                    : prev.draftForm;
+                const nextErrors = prev.validationErrors[field]
+                    ? { ...prev.validationErrors, [field]: undefined }
+                    : prev.validationErrors;
+                return { ...prev, draftForm: nextDraft, validationErrors: nextErrors };
+            });
         },
-        [enabled, canUpdate, clearTransientFeedback]
+        [enabled, canUpdate, isCmsOwned, cmsOwnerKey, clearTransientFeedback]
     );
 
     const addFeaturedProgram = useCallback(() => {
-        if (!enabled || !canUpdate) return;
+        if (!enabled || !canUpdate || !isCmsOwned) return;
         clearTransientFeedback();
 
         const nextId = `draft-prog-${Date.now()}-${++programIdCounterRef.current}`;
 
-        setDraftForm((prev) => {
-            if (!prev || prev.featuredPrograms.length >= WEBSITE_CMS_LIMITS.MAX_FEATURED_PROGRAMS) {
+        setCmsState((prev) => {
+            if (prev.ownerKey !== cmsOwnerKey) return prev;
+            const baseDraft = prev.draftForm;
+            if (
+                !baseDraft ||
+                baseDraft.featuredPrograms.length >= WEBSITE_CMS_LIMITS.MAX_FEATURED_PROGRAMS
+            ) {
                 return prev;
             }
-            return {
-                ...prev,
+            const nextDraft = {
+                ...baseDraft,
                 featuredPrograms: [
-                    ...prev.featuredPrograms,
+                    ...baseDraft.featuredPrograms,
                     {
                         id: nextId,
                         title: '',
@@ -258,12 +520,12 @@ export function useSchoolWebsiteCms(options: {
                     },
                 ],
             };
+            const nextErrors = prev.validationErrors.featuredProgramsLimit
+                ? { ...prev.validationErrors, featuredProgramsLimit: undefined }
+                : prev.validationErrors;
+            return { ...prev, draftForm: nextDraft, validationErrors: nextErrors };
         });
-
-        setValidationErrors((prev) =>
-            prev.featuredProgramsLimit ? { ...prev, featuredProgramsLimit: undefined } : prev
-        );
-    }, [enabled, canUpdate, clearTransientFeedback]);
+    }, [enabled, canUpdate, isCmsOwned, cmsOwnerKey, clearTransientFeedback]);
 
     const updateFeaturedProgramField = useCallback(
         (
@@ -271,357 +533,564 @@ export function useSchoolWebsiteCms(options: {
             field: keyof Omit<FeaturedProgramFormItem, 'id'>,
             value: string
         ) => {
-            if (!enabled || !canUpdate) return;
+            if (!enabled || !canUpdate || !isCmsOwned) return;
             clearTransientFeedback();
 
-            setDraftForm((prev) => {
-                if (!prev) return prev;
-                return {
-                    ...prev,
-                    featuredPrograms: prev.featuredPrograms.map((item) =>
-                        item.id === programId ? { ...item, [field]: value } : item
-                    ),
-                };
-            });
+            setCmsState((prev) => {
+                if (prev.ownerKey !== cmsOwnerKey) return prev;
 
-            setValidationErrors((prev) => {
-                const currentItemErrors = prev.programItems?.[programId];
-                if (!currentItemErrors || !currentItemErrors[field as keyof FeaturedProgramFieldErrors]) {
-                    return prev;
+                const baseDraft = prev.draftForm;
+                const nextDraft = baseDraft
+                    ? {
+                          ...baseDraft,
+                          featuredPrograms: baseDraft.featuredPrograms.map((item) =>
+                              item.id === programId ? { ...item, [field]: value } : item
+                          ),
+                      }
+                    : baseDraft;
+
+                const currentItemErrors = prev.validationErrors.programItems?.[programId];
+                let nextErrors = prev.validationErrors;
+                if (
+                    currentItemErrors &&
+                    currentItemErrors[field as keyof FeaturedProgramFieldErrors]
+                ) {
+                    nextErrors = {
+                        ...prev.validationErrors,
+                        programItems: {
+                            ...prev.validationErrors.programItems,
+                            [programId]: {
+                                ...currentItemErrors,
+                                [field]: undefined,
+                            },
+                        },
+                    };
                 }
 
-                const nextItemErrors: FeaturedProgramFieldErrors = {
-                    ...currentItemErrors,
-                    [field]: undefined,
-                };
-                const nextProgramItems = {
-                    ...prev.programItems,
-                    [programId]: nextItemErrors,
-                };
-
-                return {
-                    ...prev,
-                    programItems: nextProgramItems,
-                };
+                return { ...prev, draftForm: nextDraft, validationErrors: nextErrors };
             });
         },
-        [enabled, canUpdate, clearTransientFeedback]
+        [enabled, canUpdate, isCmsOwned, cmsOwnerKey, clearTransientFeedback]
     );
 
     const moveFeaturedProgram = useCallback(
         (index: number, direction: 'up' | 'down') => {
-            if (!enabled || !canUpdate) return;
+            if (!enabled || !canUpdate || !isCmsOwned) return;
             clearTransientFeedback();
 
-            setDraftForm((prev) => {
-                if (!prev) return prev;
+            setCmsState((prev) => {
+                if (prev.ownerKey !== cmsOwnerKey) return prev;
+                const baseDraft = prev.draftForm;
+                if (!baseDraft) return prev;
+
                 const targetIndex = direction === 'up' ? index - 1 : index + 1;
                 if (
                     index < 0 ||
-                    index >= prev.featuredPrograms.length ||
+                    index >= baseDraft.featuredPrograms.length ||
                     targetIndex < 0 ||
-                    targetIndex >= prev.featuredPrograms.length
+                    targetIndex >= baseDraft.featuredPrograms.length
                 ) {
                     return prev;
                 }
 
-                const next = [...prev.featuredPrograms];
+                const next = [...baseDraft.featuredPrograms];
                 const [moved] = next.splice(index, 1);
                 next.splice(targetIndex, 0, moved);
 
                 return {
                     ...prev,
-                    featuredPrograms: next,
+                    draftForm: { ...baseDraft, featuredPrograms: next },
                 };
             });
         },
-        [enabled, canUpdate, clearTransientFeedback]
+        [enabled, canUpdate, isCmsOwned, cmsOwnerKey, clearTransientFeedback]
     );
 
     const removeFeaturedProgram = useCallback(
         (programId: string) => {
-            if (!enabled || !canUpdate) return;
+            if (!enabled || !canUpdate || !isCmsOwned) return;
             clearTransientFeedback();
 
-            setDraftForm((prev) =>
-                prev
+            setCmsState((prev) => {
+                if (prev.ownerKey !== cmsOwnerKey) return prev;
+
+                const baseDraft = prev.draftForm;
+                const nextDraft = baseDraft
                     ? {
-                          ...prev,
-                          featuredPrograms: prev.featuredPrograms.filter(
+                          ...baseDraft,
+                          featuredPrograms: baseDraft.featuredPrograms.filter(
                               (item) => item.id !== programId
                           ),
                       }
-                    : prev
-            );
+                    : baseDraft;
 
-            setValidationErrors((prev) => {
-                if (!prev.programItems?.[programId] && !prev.featuredProgramsLimit) {
-                    return prev;
+                let nextErrors = prev.validationErrors;
+                if (
+                    prev.validationErrors.programItems?.[programId] ||
+                    prev.validationErrors.featuredProgramsLimit
+                ) {
+                    const nextProgramItems = prev.validationErrors.programItems
+                        ? { ...prev.validationErrors.programItems }
+                        : undefined;
+                    if (nextProgramItems) {
+                        delete nextProgramItems[programId];
+                    }
+                    nextErrors = {
+                        ...prev.validationErrors,
+                        featuredProgramsLimit: undefined,
+                        programItems: nextProgramItems,
+                    };
                 }
-                const nextProgramItems = prev.programItems ? { ...prev.programItems } : undefined;
-                if (nextProgramItems) {
-                    delete nextProgramItems[programId];
-                }
-                return {
-                    ...prev,
-                    featuredProgramsLimit: undefined,
-                    programItems: nextProgramItems,
-                };
+
+                return { ...prev, draftForm: nextDraft, validationErrors: nextErrors };
             });
         },
-        [enabled, canUpdate, clearTransientFeedback]
+        [enabled, canUpdate, isCmsOwned, cmsOwnerKey, clearTransientFeedback]
     );
 
     const addSocialLink = useCallback(() => {
-        if (!enabled || !canUpdate) return;
+        if (!enabled || !canUpdate || !isCmsOwned) return;
         clearTransientFeedback();
 
-        setDraftForm((prev) => {
-            if (!prev) return prev;
-            const used = new Set(prev.socialLinks.map((item) => item.platform));
+        setCmsState((prev) => {
+            if (prev.ownerKey !== cmsOwnerKey) return prev;
+            const baseDraft = prev.draftForm;
+            if (!baseDraft) return prev;
+            const used = new Set(baseDraft.socialLinks.map((item) => item.platform));
             const available = SUPPORTED_SOCIAL_PLATFORMS.find((item) => !used.has(item.key));
             if (!available) return prev;
 
             return {
                 ...prev,
-                socialLinks: [...prev.socialLinks, { platform: available.key, url: '' }],
+                draftForm: {
+                    ...baseDraft,
+                    socialLinks: [
+                        ...baseDraft.socialLinks,
+                        { platform: available.key, url: '' },
+                    ],
+                },
             };
         });
-    }, [enabled, canUpdate, clearTransientFeedback]);
+    }, [enabled, canUpdate, isCmsOwned, cmsOwnerKey, clearTransientFeedback]);
 
     const changeSocialLinkPlatform = useCallback(
         (currentPlatform: SocialPlatformKey, nextPlatform: SocialPlatformKey) => {
-            if (!enabled || !canUpdate || currentPlatform === nextPlatform) return;
+            if (!enabled || !canUpdate || !isCmsOwned || currentPlatform === nextPlatform) return;
             clearTransientFeedback();
 
-            setDraftForm((prev) => {
-                if (!prev) return prev;
-                if (prev.socialLinks.some((item) => item.platform === nextPlatform)) {
+            setCmsState((prev) => {
+                if (prev.ownerKey !== cmsOwnerKey) return prev;
+                const baseDraft = prev.draftForm;
+                if (!baseDraft) return prev;
+                if (baseDraft.socialLinks.some((item) => item.platform === nextPlatform)) {
                     return prev;
                 }
-                return {
-                    ...prev,
-                    socialLinks: prev.socialLinks.map((item) =>
+
+                const nextDraft = {
+                    ...baseDraft,
+                    socialLinks: baseDraft.socialLinks.map((item) =>
                         item.platform === currentPlatform
                             ? { ...item, platform: nextPlatform }
                             : item
                     ),
                 };
-            });
 
-            setValidationErrors((prev) => {
-                if (!prev.socialLinks?.[currentPlatform]) return prev;
-                const nextSocial = { ...prev.socialLinks };
-                nextSocial[nextPlatform] = nextSocial[currentPlatform];
-                delete nextSocial[currentPlatform];
-                return { ...prev, socialLinks: nextSocial };
+                let nextErrors = prev.validationErrors;
+                if (prev.validationErrors.socialLinks?.[currentPlatform]) {
+                    const nextSocial = { ...prev.validationErrors.socialLinks };
+                    nextSocial[nextPlatform] = nextSocial[currentPlatform];
+                    delete nextSocial[currentPlatform];
+                    nextErrors = { ...prev.validationErrors, socialLinks: nextSocial };
+                }
+
+                return { ...prev, draftForm: nextDraft, validationErrors: nextErrors };
             });
         },
-        [enabled, canUpdate, clearTransientFeedback]
+        [enabled, canUpdate, isCmsOwned, cmsOwnerKey, clearTransientFeedback]
     );
 
     const updateSocialLinkUrl = useCallback(
         (platform: SocialPlatformKey, url: string) => {
-            if (!enabled || !canUpdate) return;
+            if (!enabled || !canUpdate || !isCmsOwned) return;
             clearTransientFeedback();
 
-            setDraftForm((prev) =>
-                prev
+            setCmsState((prev) => {
+                if (prev.ownerKey !== cmsOwnerKey) return prev;
+                const baseDraft = prev.draftForm;
+                const nextDraft = baseDraft
                     ? {
-                          ...prev,
-                          socialLinks: prev.socialLinks.map((item) =>
+                          ...baseDraft,
+                          socialLinks: baseDraft.socialLinks.map((item) =>
                               item.platform === platform ? { ...item, url } : item
                           ),
                       }
-                    : prev
-            );
+                    : baseDraft;
 
-            setValidationErrors((prev) => {
-                if (!prev.socialLinks?.[platform]) return prev;
-                const nextSocial = { ...prev.socialLinks };
-                delete nextSocial[platform];
-                return { ...prev, socialLinks: nextSocial };
+                let nextErrors = prev.validationErrors;
+                if (prev.validationErrors.socialLinks?.[platform]) {
+                    const nextSocial = { ...prev.validationErrors.socialLinks };
+                    delete nextSocial[platform];
+                    nextErrors = { ...prev.validationErrors, socialLinks: nextSocial };
+                }
+
+                return { ...prev, draftForm: nextDraft, validationErrors: nextErrors };
             });
         },
-        [enabled, canUpdate, clearTransientFeedback]
+        [enabled, canUpdate, isCmsOwned, cmsOwnerKey, clearTransientFeedback]
     );
 
     const removeSocialLink = useCallback(
         (platform: SocialPlatformKey) => {
-            if (!enabled || !canUpdate) return;
+            if (!enabled || !canUpdate || !isCmsOwned) return;
             clearTransientFeedback();
 
-            setDraftForm((prev) =>
-                prev
+            setCmsState((prev) => {
+                if (prev.ownerKey !== cmsOwnerKey) return prev;
+                const baseDraft = prev.draftForm;
+                const nextDraft = baseDraft
                     ? {
-                          ...prev,
-                          socialLinks: prev.socialLinks.filter(
+                          ...baseDraft,
+                          socialLinks: baseDraft.socialLinks.filter(
                               (item) => item.platform !== platform
                           ),
                       }
-                    : prev
-            );
+                    : baseDraft;
 
-            setValidationErrors((prev) => {
-                if (!prev.socialLinks?.[platform]) return prev;
-                const nextSocial = { ...prev.socialLinks };
-                delete nextSocial[platform];
-                return { ...prev, socialLinks: nextSocial };
+                let nextErrors = prev.validationErrors;
+                if (prev.validationErrors.socialLinks?.[platform]) {
+                    const nextSocial = { ...prev.validationErrors.socialLinks };
+                    delete nextSocial[platform];
+                    nextErrors = { ...prev.validationErrors, socialLinks: nextSocial };
+                }
+
+                return { ...prev, draftForm: nextDraft, validationErrors: nextErrors };
             });
         },
-        [enabled, canUpdate, clearTransientFeedback]
+        [enabled, canUpdate, isCmsOwned, cmsOwnerKey, clearTransientFeedback]
     );
 
     const discardLocalChanges = useCallback(() => {
-        if (!enabled || !savedState) return;
-        setDraftForm(toWebsiteCmsFormValues(savedState.draft));
-        setValidationErrors({});
+        if (!enabled || !isCmsOwned || !cmsState.savedState) return;
+        setCmsState((prev) => {
+            if (prev.ownerKey !== cmsOwnerKey || !prev.savedState) return prev;
+            return {
+                ...prev,
+                draftForm: toWebsiteCmsFormValues(prev.savedState.draft),
+                validationErrors: EMPTY_VALIDATION_ERRORS,
+            };
+        });
         clearTransientFeedback();
-    }, [enabled, savedState, clearTransientFeedback]);
+    }, [enabled, isCmsOwned, cmsOwnerKey, cmsState.savedState, clearTransientFeedback]);
 
     const saveDraft = useCallback(async (): Promise<WebsiteCmsSubmitResult> => {
+        const form = isCmsOwned ? cmsState.draftForm : null;
         if (
             !enabled ||
-            !tenantId ||
+            !verifiedTenantId ||
             !canUpdate ||
-            !draftForm ||
-            isSavingDraftRef.current ||
-            isPublishingRef.current
+            !cmsOwnerKey ||
+            !form ||
+            inFlightActionOwnerRef.current === cmsOwnerKey
         ) {
             return { ok: false };
         }
 
+        const capturedOwner = cmsOwnerKey;
+        const capturedTenantId = verifiedTenantId;
+        const capturedVersion = cmsVersionRef.current;
+
         clearTransientFeedback();
 
-        const validation = validateWebsiteCmsForm(draftForm);
+        const validation = validateWebsiteCmsForm(form);
         if (!validation.valid) {
-            setValidationErrors(validation.errors);
+            setCmsState((prev) =>
+                prev.ownerKey === capturedOwner
+                    ? { ...prev, validationErrors: validation.errors }
+                    : prev
+            );
             return {
                 ok: false,
                 firstErrorSection: getFirstSectionWithErrors(validation.errors),
             };
         }
-        setValidationErrors({});
+        setCmsState((prev) =>
+            prev.ownerKey === capturedOwner ? { ...prev, validationErrors: {} } : prev
+        );
 
-        isSavingDraftRef.current = true;
-        setIsSavingDraft(true);
+        inFlightActionOwnerRef.current = capturedOwner;
+        setActionState((prev) =>
+            prev.ownerKey === capturedOwner
+                ? { ...prev, isSavingDraft: true }
+                : {
+                      ownerKey: capturedOwner,
+                      error: null,
+                      notice: null,
+                      isSavingDraft: true,
+                      isPublishing: false,
+                  }
+        );
 
         try {
-            const response = await saveSchoolWebsiteDraft(validation.payload, tenantId);
-            setSavedState(response.website);
-            setDraftForm(toWebsiteCmsFormValues(response.website.draft));
-            setActionNotice(
-                response.message ||
-                    'Website draft saved successfully. Public site visitors will continue seeing previously published content until you publish.'
+            const response = await saveSchoolWebsiteDraft(validation.payload, capturedTenantId);
+
+            if (
+                !shouldCommitScopedOwnerResponse(
+                    activeCmsOwnerRef.current,
+                    capturedOwner,
+                    cmsVersionRef.current,
+                    capturedVersion,
+                    false
+                )
+            ) {
+                return { ok: false };
+            }
+
+            setCmsState((prev) =>
+                prev.ownerKey === capturedOwner
+                    ? {
+                          ...prev,
+                          savedState: response.website,
+                          draftForm: toWebsiteCmsFormValues(response.website.draft),
+                          error: null,
+                      }
+                    : prev
             );
+            setActionState({
+                ownerKey: capturedOwner,
+                error: null,
+                notice:
+                    response.message ||
+                    'Website draft saved successfully. Public site visitors will continue seeing previously published content until you publish.',
+                isSavingDraft: false,
+                isPublishing: false,
+            });
             return { ok: true };
         } catch (error: unknown) {
             let mappedErrors: WebsiteCmsValidationErrors = {};
             if (error instanceof ApiError && error.validationErrors) {
                 mappedErrors = mapBackendWebsiteValidationErrors(
                     error.validationErrors,
-                    draftForm.featuredPrograms.map((item) => item.id)
+                    form.featuredPrograms.map((item) => item.id)
                 );
-                setValidationErrors(mappedErrors);
             }
 
-            const unavailable = isWebsiteCmsBackendUnavailableError(error);
-            setActionError({
-                isBackendUnavailable: unavailable,
-                message: unavailable
-                    ? 'Website draft endpoint (PUT /api/school/website/draft) is pending backend implementation. Your local edits remain preserved in this session.'
-                    : error instanceof Error && error.message
-                      ? error.message
-                      : 'Unable to save website draft.',
-            });
+            if (
+                shouldCommitScopedOwnerResponse(
+                    activeCmsOwnerRef.current,
+                    capturedOwner,
+                    cmsVersionRef.current,
+                    capturedVersion,
+                    false
+                )
+            ) {
+                if (error instanceof ApiError && error.validationErrors) {
+                    setCmsState((prev) =>
+                        prev.ownerKey === capturedOwner
+                            ? { ...prev, validationErrors: mappedErrors }
+                            : prev
+                    );
+                }
+
+                const unavailable = isWebsiteCmsBackendUnavailableError(error);
+                setActionState({
+                    ownerKey: capturedOwner,
+                    error: {
+                        isBackendUnavailable: unavailable,
+                        message: unavailable
+                            ? 'Website draft endpoint (PUT /api/school/website/draft) is pending backend implementation. Your local edits remain preserved in this session.'
+                            : error instanceof Error && error.message
+                              ? error.message
+                              : 'Unable to save website draft.',
+                    },
+                    notice: null,
+                    isSavingDraft: false,
+                    isPublishing: false,
+                });
+            }
             return {
                 ok: false,
                 firstErrorSection: getFirstSectionWithErrors(mappedErrors),
             };
         } finally {
-            isSavingDraftRef.current = false;
-            setIsSavingDraft(false);
+            if (inFlightActionOwnerRef.current === capturedOwner) {
+                inFlightActionOwnerRef.current = null;
+            }
+            setActionState((prev) =>
+                prev.ownerKey === capturedOwner ? { ...prev, isSavingDraft: false } : prev
+            );
         }
-    }, [enabled, tenantId, canUpdate, draftForm, clearTransientFeedback]);
+    }, [
+        enabled,
+        verifiedTenantId,
+        canUpdate,
+        cmsOwnerKey,
+        isCmsOwned,
+        cmsState,
+        clearTransientFeedback,
+    ]);
 
     const publishWebsite = useCallback(async (): Promise<WebsiteCmsSubmitResult> => {
+        const form = isCmsOwned ? cmsState.draftForm : null;
         if (
             !enabled ||
-            !tenantId ||
+            !verifiedTenantId ||
             !canPublish ||
-            !draftForm ||
-            isSavingDraftRef.current ||
-            isPublishingRef.current
+            !cmsOwnerKey ||
+            !form ||
+            inFlightActionOwnerRef.current === cmsOwnerKey
         ) {
             return { ok: false };
         }
 
+        const capturedOwner = cmsOwnerKey;
+        const capturedTenantId = verifiedTenantId;
+        const capturedVersion = cmsVersionRef.current;
+
         clearTransientFeedback();
 
-        const validation = validateWebsiteCmsForm(draftForm);
+        const validation = validateWebsiteCmsForm(form);
         if (!validation.valid) {
-            setValidationErrors(validation.errors);
+            setCmsState((prev) =>
+                prev.ownerKey === capturedOwner
+                    ? { ...prev, validationErrors: validation.errors }
+                    : prev
+            );
             return {
                 ok: false,
                 firstErrorSection: getFirstSectionWithErrors(validation.errors),
             };
         }
-        setValidationErrors({});
+        setCmsState((prev) =>
+            prev.ownerKey === capturedOwner ? { ...prev, validationErrors: {} } : prev
+        );
 
-        isPublishingRef.current = true;
-        setIsPublishing(true);
+        inFlightActionOwnerRef.current = capturedOwner;
+        setActionState((prev) =>
+            prev.ownerKey === capturedOwner
+                ? { ...prev, isPublishing: true }
+                : {
+                      ownerKey: capturedOwner,
+                      error: null,
+                      notice: null,
+                      isSavingDraft: false,
+                      isPublishing: true,
+                  }
+        );
 
         try {
             const response = await publishSchoolWebsite(
-                tenantId,
+                capturedTenantId,
                 canUpdate ? validation.payload : undefined
             );
-            setSavedState(response.website);
-            setDraftForm(toWebsiteCmsFormValues(response.website.draft));
-            setActionNotice(
-                response.message || 'School website published successfully and is now live.'
+
+            if (
+                !shouldCommitScopedOwnerResponse(
+                    activeCmsOwnerRef.current,
+                    capturedOwner,
+                    cmsVersionRef.current,
+                    capturedVersion,
+                    false
+                )
+            ) {
+                return { ok: false };
+            }
+
+            setCmsState((prev) =>
+                prev.ownerKey === capturedOwner
+                    ? {
+                          ...prev,
+                          savedState: response.website,
+                          draftForm: toWebsiteCmsFormValues(response.website.draft),
+                          error: null,
+                      }
+                    : prev
             );
+            setActionState({
+                ownerKey: capturedOwner,
+                error: null,
+                notice:
+                    response.message ||
+                    'School website published successfully and is now live.',
+                isSavingDraft: false,
+                isPublishing: false,
+            });
             return { ok: true };
         } catch (error: unknown) {
             let mappedErrors: WebsiteCmsValidationErrors = {};
             if (error instanceof ApiError && error.validationErrors) {
                 mappedErrors = mapBackendWebsiteValidationErrors(
                     error.validationErrors,
-                    draftForm.featuredPrograms.map((item) => item.id)
+                    form.featuredPrograms.map((item) => item.id)
                 );
-                setValidationErrors(mappedErrors);
             }
 
-            const unavailable = isWebsiteCmsBackendUnavailableError(error);
-            setActionError({
-                isBackendUnavailable: unavailable,
-                message: unavailable
-                    ? 'Website publish endpoint (POST /api/school/website/publish) is pending backend implementation. Publication status has not changed, and your local edits remain preserved.'
-                    : error instanceof Error && error.message
-                      ? error.message
-                      : 'Unable to publish school website.',
-            });
+            if (
+                shouldCommitScopedOwnerResponse(
+                    activeCmsOwnerRef.current,
+                    capturedOwner,
+                    cmsVersionRef.current,
+                    capturedVersion,
+                    false
+                )
+            ) {
+                if (error instanceof ApiError && error.validationErrors) {
+                    setCmsState((prev) =>
+                        prev.ownerKey === capturedOwner
+                            ? { ...prev, validationErrors: mappedErrors }
+                            : prev
+                    );
+                }
+
+                const unavailable = isWebsiteCmsBackendUnavailableError(error);
+                setActionState({
+                    ownerKey: capturedOwner,
+                    error: {
+                        isBackendUnavailable: unavailable,
+                        message: unavailable
+                            ? 'Website publish endpoint (POST /api/school/website/publish) is pending backend implementation. Publication status has not changed, and your local edits remain preserved.'
+                            : error instanceof Error && error.message
+                              ? error.message
+                              : 'Unable to publish school website.',
+                    },
+                    notice: null,
+                    isSavingDraft: false,
+                    isPublishing: false,
+                });
+            }
             return {
                 ok: false,
                 firstErrorSection: getFirstSectionWithErrors(mappedErrors),
             };
         } finally {
-            isPublishingRef.current = false;
-            setIsPublishing(false);
+            if (inFlightActionOwnerRef.current === capturedOwner) {
+                inFlightActionOwnerRef.current = null;
+            }
+            setActionState((prev) =>
+                prev.ownerKey === capturedOwner ? { ...prev, isPublishing: false } : prev
+            );
         }
-    }, [enabled, tenantId, canPublish, canUpdate, draftForm, clearTransientFeedback]);
+    }, [
+        enabled,
+        verifiedTenantId,
+        canPublish,
+        canUpdate,
+        cmsOwnerKey,
+        isCmsOwned,
+        cmsState,
+        clearTransientFeedback,
+    ]);
 
     const reloadAll = useCallback(() => {
-        if (!enabled || !tenantId) return;
+        if (!activeCmsOwnerRef.current || !verifiedTenantId) return;
         clearTransientFeedback();
         setReloadCounter((prev) => prev + 1);
-    }, [enabled, tenantId, clearTransientFeedback]);
+    }, [verifiedTenantId, clearTransientFeedback]);
 
     return {
         savedState: effectiveSavedState,
         draftForm: effectiveDraftForm,
         previewConfig,
-        validationErrors,
+        validationErrors: effectiveValidationErrors,
         sectionErrorCounts,
         sectionUnsavedMap,
         hasUnsavedChanges,
@@ -646,4 +1115,3 @@ export function useSchoolWebsiteCms(options: {
         reloadAll,
     };
 }
-

@@ -43,6 +43,7 @@ export const PaymentVerificationPage: React.FC = () => {
         error,
         isBackendUnavailable,
         filters,
+        dateRangeError,
         setPage,
         setSearch,
         setStatusFilter,
@@ -298,6 +299,11 @@ export const PaymentVerificationPage: React.FC = () => {
                                 </div>
                             </div>
                         </div>
+                        {dateRangeError && (
+                            <p className="mt-2 text-xs font-medium text-red-600" role="alert">
+                                {dateRangeError}
+                            </p>
+                        )}
                     </div>
 
                     {/* Backend Unavailable Notice */}

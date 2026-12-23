@@ -1,10 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DashboardEmptyState } from '../../../components/Dashboards/DashboardEmptyState';
 import { DashboardOverviewCard } from '../../../components/Dashboards/DashboardOverviewCard';
 import { DashboardPageHeader } from '../../../components/Dashboards/DashboardPageHeader';
 import { PLATFORM_PERMISSIONS } from '../../../constants/permissions';
 import { usePermissions } from '../../../hooks/usePermissions';
+import {
+    isPlatformRequestCancellation,
+    shouldCommitScopedPlatformResponse,
+    usePlatformOwnerKey,
+    type PlatformOwnerScopeOptions,
+} from '../../platform-admin/utils/platform-owner-scope';
 import type { PaginationMeta } from '../../../types/api.types';
 import { DomainDetailModal } from '../../domains/components/DomainDetailModal';
 import { DomainVerificationBadge } from '../../domains/components/DomainVerificationBadge';
@@ -30,6 +36,12 @@ import {
 import { formatTenantDate, formatTenantStatusLabel } from '../utils/tenant-formatters';
 
 const DEFAULT_PAGE_SIZE = 10;
+const EMPTY_TENANTS: ManagedTenant[] = [];
+
+const TENANTS_PAGE_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'tenants-page',
+    requiredPermissions: [PLATFORM_PERMISSIONS.TENANTS_MANAGE],
+};
 
 interface DirectoryQueryState {
     page: number;
@@ -42,11 +54,30 @@ interface DirectoryFetchError {
     isBackendUnavailable: boolean;
 }
 
+interface ScopedTenantsState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    commitVersion: number;
+    tenants: ManagedTenant[];
+    pagination: PaginationMeta | null;
+    fetchError: DirectoryFetchError | null;
+}
+
+const EMPTY_SCOPED_TENANTS_STATE: ScopedTenantsState = {
+    ownerKey: null,
+    requestKey: null,
+    commitVersion: 0,
+    tenants: EMPTY_TENANTS,
+    pagination: null,
+    fetchError: null,
+};
+
 export const TenantsPage: React.FC = () => {
     const { hasPermission } = usePermissions();
     const canManageTenants = hasPermission(PLATFORM_PERMISSIONS.TENANTS_MANAGE);
     const canManageDomains = hasPermission(PLATFORM_PERMISSIONS.DOMAINS_MANAGE);
     const canManageOnboarding = hasPermission(PLATFORM_PERMISSIONS.ONBOARDING_MANAGE);
+    const ownerKey = usePlatformOwnerKey(TENANTS_PAGE_OWNER_SCOPE);
 
     const [query, setQuery] = useState<DirectoryQueryState>({
         page: 1,
@@ -56,10 +87,9 @@ export const TenantsPage: React.FC = () => {
     const [searchInput, setSearchInput] = useState('');
     const [reloadCounter, setReloadCounter] = useState(0);
 
-    const [tenants, setTenants] = useState<ManagedTenant[]>([]);
-    const [pagination, setPagination] = useState<PaginationMeta | null>(null);
-    const [isLoading, setIsLoading] = useState(true);
-    const [fetchError, setFetchError] = useState<DirectoryFetchError | null>(null);
+    const [directoryState, setDirectoryState] = useState<ScopedTenantsState>(
+        EMPTY_SCOPED_TENANTS_STATE
+    );
 
     const [isProvisionModalOpen, setIsProvisionModalOpen] = useState(false);
     const [selectedTenant, setSelectedTenant] = useState<ManagedTenant | null>(null);
@@ -72,45 +102,153 @@ export const TenantsPage: React.FC = () => {
         null
     );
 
+    const activeOwnerRef = useRef<string | null>(ownerKey);
     const requestVersionRef = useRef(0);
+    const isMountedRef = useRef(true);
 
     useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
+
+    const queryKey = useMemo(() => JSON.stringify(query), [query]);
+    const requestKey = ownerKey ? `${ownerKey}::${queryKey}::${reloadCounter}` : null;
+
+    useEffect(() => {
+        activeOwnerRef.current = ownerKey;
+        const leavingOwnerKey = ownerKey;
+
+        return () => {
+            const leavingVersion = requestVersionRef.current;
+            if (activeOwnerRef.current === leavingOwnerKey) {
+                activeOwnerRef.current = null;
+            }
+            requestVersionRef.current += 1;
+
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    if (!isMountedRef.current) return;
+                    setDirectoryState((prev) =>
+                        prev.ownerKey === leavingOwnerKey && prev.commitVersion <= leavingVersion
+                            ? EMPTY_SCOPED_TENANTS_STATE
+                            : prev
+                    );
+                });
+            }
+        };
+    }, [ownerKey]);
+
+    useEffect(() => {
+        if (!requestKey || !ownerKey) return;
+
+        const controller = new AbortController();
+        const capturedOwnerKey = ownerKey;
+        const capturedRequestKey = requestKey;
         const currentVersion = ++requestVersionRef.current;
 
-        listTenants({
-            page: query.page,
-            limit: DEFAULT_PAGE_SIZE,
-            search: query.search || undefined,
-            status: query.status || undefined,
-        })
+        listTenants(
+            {
+                page: query.page,
+                limit: DEFAULT_PAGE_SIZE,
+                search: query.search || undefined,
+                status: query.status || undefined,
+            },
+            controller.signal
+        )
             .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setTenants(response.items);
-                setPagination(response.pagination);
-                setFetchError(null);
-            })
-            .catch((error: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setTenants([]);
-                setPagination(null);
-                setFetchError({
-                    isBackendUnavailable: isTenantBackendUnavailableError(error),
-                    message:
-                        error instanceof Error && error.message
-                            ? error.message
-                            : 'Failed to load tenant directory.',
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        requestVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setDirectoryState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    tenants: response.items,
+                    pagination: response.pagination,
+                    fetchError: null,
                 });
             })
-            .finally(() => {
-                if (currentVersion === requestVersionRef.current) {
-                    setIsLoading(false);
+            .catch((error: unknown) => {
+                if (isPlatformRequestCancellation(error, controller.signal)) {
+                    if (
+                        !controller.signal.aborted &&
+                        shouldCommitScopedPlatformResponse(
+                            activeOwnerRef.current,
+                            capturedOwnerKey,
+                            requestVersionRef.current,
+                            currentVersion,
+                            false
+                        )
+                    ) {
+                        setDirectoryState((prev) =>
+                            prev.ownerKey === capturedOwnerKey
+                                ? { ...prev, requestKey: capturedRequestKey }
+                                : {
+                                      ...EMPTY_SCOPED_TENANTS_STATE,
+                                      ownerKey: capturedOwnerKey,
+                                      requestKey: capturedRequestKey,
+                                      commitVersion: currentVersion,
+                                  }
+                        );
+                    }
+                    return;
                 }
+                if (
+                    !shouldCommitScopedPlatformResponse(
+                        activeOwnerRef.current,
+                        capturedOwnerKey,
+                        requestVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setDirectoryState({
+                    ownerKey: capturedOwnerKey,
+                    requestKey: capturedRequestKey,
+                    commitVersion: currentVersion,
+                    tenants: EMPTY_TENANTS,
+                    pagination: null,
+                    fetchError: {
+                        isBackendUnavailable: isTenantBackendUnavailableError(error),
+                        message:
+                            error instanceof Error && error.message
+                                ? error.message
+                                : 'Failed to load tenant directory.',
+                    },
+                });
             });
-    }, [query, reloadCounter]);
+
+        return () => {
+            controller.abort();
+        };
+    }, [requestKey, ownerKey, query]);
+
+    const isOwnerMatch = Boolean(ownerKey && directoryState.ownerKey === ownerKey);
+    const tenants = isOwnerMatch ? directoryState.tenants : EMPTY_TENANTS;
+    const pagination = isOwnerMatch ? directoryState.pagination : null;
+    const fetchError = isOwnerMatch ? directoryState.fetchError : null;
+    const isLoading =
+        Boolean(requestKey) && !(isOwnerMatch && directoryState.requestKey === requestKey);
 
     const triggerReload = useCallback((nextQuery?: DirectoryQueryState) => {
-        setIsLoading(true);
-        setFetchError(null);
+        const currentOwner = activeOwnerRef.current;
+        if (!currentOwner) return;
+
+        setDirectoryState((prev) =>
+            prev.ownerKey === currentOwner ? { ...prev, fetchError: null } : prev
+        );
         if (nextQuery) {
             setQuery(nextQuery);
         } else {
@@ -193,8 +331,18 @@ export const TenantsPage: React.FC = () => {
     };
 
     const handleTenantUpdated = (updatedTenant: ManagedTenant) => {
-        setTenants((prev) =>
-            prev.map((item) => (item.id === updatedTenant.id ? updatedTenant : item))
+        const currentOwner = activeOwnerRef.current;
+        if (!currentOwner) return;
+
+        setDirectoryState((prev) =>
+            prev.ownerKey === currentOwner
+                ? {
+                      ...prev,
+                      tenants: prev.tenants.map((item) =>
+                          item.id === updatedTenant.id ? updatedTenant : item
+                      ),
+                  }
+                : prev
         );
         setSelectedTenant(updatedTenant);
         setStatusNotice(`Updated status for "${updatedTenant.name}".`);

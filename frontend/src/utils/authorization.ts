@@ -5,11 +5,13 @@ import {
     PLATFORM_PERMISSIONS,
     SCHOOL_ADMIN_ROUTE_PERMISSIONS,
     SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS,
+    SCHOOL_TEACHER_ROUTE_PERMISSIONS,
     isPlatformPermissionKey,
     validatePlatformPermissionArray,
     type PermissionKey,
     type PlatformPermissionKey,
 } from '../constants/permissions';
+import { areTenantIdentitiesEqual, normalizeTenantId } from './tenant-identity';
 
 export { isPlatformPermissionKey };
 
@@ -232,7 +234,35 @@ const SCHOOL_ROUTE_ACCESS_MAP: Readonly<Record<string, SchoolRouteAccessRule>> =
         allPermissions: SCHOOL_ADMIN_ROUTE_PERMISSIONS.FINANCE,
     },
     '/teacher': { role: 'TEACHER' },
+    '/teacher/classes': {
+        role: 'TEACHER',
+        allPermissions: SCHOOL_TEACHER_ROUTE_PERMISSIONS.CLASSES,
+    },
+    '/teacher/assignments': {
+        role: 'TEACHER',
+        allPermissions: SCHOOL_TEACHER_ROUTE_PERMISSIONS.ASSIGNMENTS,
+    },
+    '/teacher/attendance': {
+        role: 'TEACHER',
+        allPermissions: SCHOOL_TEACHER_ROUTE_PERMISSIONS.ATTENDANCE,
+    },
+    '/teacher/assessments': {
+        role: 'TEACHER',
+        allPermissions: SCHOOL_TEACHER_ROUTE_PERMISSIONS.ASSESSMENTS,
+    },
+    '/teacher/announcements': {
+        role: 'TEACHER',
+        allPermissions: SCHOOL_TEACHER_ROUTE_PERMISSIONS.ANNOUNCEMENTS,
+    },
     '/student': { role: 'STUDENT' },
+    '/student/profile': { role: 'STUDENT' },
+    '/student/enrollments': { role: 'STUDENT' },
+    '/student/courses': { role: 'STUDENT' },
+    '/student/announcements': { role: 'STUDENT' },
+    '/student/assignments': { role: 'STUDENT' },
+    '/student/assessments': { role: 'STUDENT' },
+    '/student/attendance': { role: 'STUDENT' },
+    '/student/finance': { role: 'STUDENT' },
     '/accountant': { role: 'SCHOOL_ACCOUNTANT' },
     '/accountant/payments': {
         role: 'SCHOOL_ACCOUNTANT',
@@ -296,7 +326,10 @@ function matchesVerifiedSchoolTenant(
     userTenantId: string,
     expectedTenantId?: string | null
 ): boolean {
-    if (typeof userTenantId !== 'string' || userTenantId.trim() === '') {
+    // Normalize before validation/comparison so whitespace variants of the same
+    // tenant are treated as equal and blank identifiers always fail closed.
+    const normalizedUserTenantId = normalizeTenantId(userTenantId);
+    if (normalizedUserTenantId === '') {
         return false;
     }
 
@@ -304,7 +337,7 @@ function matchesVerifiedSchoolTenant(
         return true;
     }
 
-    return typeof expectedTenantId === 'string' && expectedTenantId.trim() !== '' && userTenantId === expectedTenantId;
+    return areTenantIdentitiesEqual(normalizedUserTenantId, expectedTenantId);
 }
 
 /**
@@ -361,6 +394,15 @@ export function getAuthorizedRedirectPath(
 
         const routeRule = SCHOOL_ROUTE_ACCESS_MAP[normalizedPath];
         if (!hasRole(user, routeRule.role)) {
+            return null;
+        }
+
+        // Prevent non-ACTIVE Student sessions from redirecting directly into protected Student workspaces.
+        if (
+            routeRule.role === 'STUDENT' &&
+            normalizedPath !== '/student' &&
+            user.status !== 'ACTIVE'
+        ) {
             return null;
         }
 

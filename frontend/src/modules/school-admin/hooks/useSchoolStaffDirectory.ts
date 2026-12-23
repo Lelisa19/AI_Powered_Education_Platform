@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
+import { useTenantContext } from '../../../app/providers/TenantProvider';
+import { useAuth } from '../../../hooks/useAuth';
 import { ApiError } from '../../../services/api/api-error';
 import type { PaginationMeta } from '../../../types/api.types';
+import {
+    deriveSchoolOwnerKey,
+    deriveVerifiedSchoolOwnerIdentity,
+    shouldCommitScopedOwnerResponse,
+} from '../../../utils/school-owner-scope';
 import {
     isSchoolStaffBackendUnavailableError,
     listSchoolStaffAccounts,
@@ -46,158 +54,322 @@ function isInvitationStatusFilter(
     );
 }
 
+/**
+ * Owner-scoped stream state. `ownerKey` records which verified tenant/user (and
+ * permission scope) the stored payload belongs to, so a stale payload can never be
+ * surfaced once the active owner changes.
+ */
+interface ScopedStaffStreamState<TItem> {
+    ownerKey: string | null;
+    requestKey: string | null;
+    items: TItem[];
+    pagination: PaginationMeta | null;
+    error: StaffDirectoryFetchError | null;
+}
+
+const EMPTY_ACCOUNTS_STATE: ScopedStaffStreamState<SchoolStaffAccount> = {
+    ownerKey: null,
+    requestKey: null,
+    items: [],
+    pagination: null,
+    error: null,
+};
+
+const EMPTY_INVITATIONS_STATE: ScopedStaffStreamState<SchoolStaffInvitation> = {
+    ownerKey: null,
+    requestKey: null,
+    items: [],
+    pagination: null,
+    error: null,
+};
+
 export function useSchoolStaffDirectory(
     query: StaffDirectoryQueryState,
     expectedTenantId: string | null,
     enabled: boolean
 ) {
-    const [accounts, setAccounts] = useState<SchoolStaffAccount[]>([]);
-    const [accountsPagination, setAccountsPagination] = useState<PaginationMeta | null>(null);
-    const [accountsError, setAccountsError] = useState<StaffDirectoryFetchError | null>(null);
-    const [settledAccountsKey, setSettledAccountsKey] = useState<string | null>(null);
+    const { user } = useAuth();
+    const { classification } = useTenantContext();
 
-    const [invitations, setInvitations] = useState<SchoolStaffInvitation[]>([]);
-    const [invitationsPagination, setInvitationsPagination] = useState<PaginationMeta | null>(null);
-    const [invitationsError, setInvitationsError] = useState<StaffDirectoryFetchError | null>(null);
-    const [settledInvitationsKey, setSettledInvitationsKey] = useState<string | null>(null);
+    const [accountsState, setAccountsState] =
+        useState<ScopedStaffStreamState<SchoolStaffAccount>>(EMPTY_ACCOUNTS_STATE);
+    const [invitationsState, setInvitationsState] =
+        useState<ScopedStaffStreamState<SchoolStaffInvitation>>(EMPTY_INVITATIONS_STATE);
 
     const [reloadCounter, setReloadCounter] = useState(0);
-    const requestVersionRef = useRef(0);
+
+    const accountsVersionRef = useRef(0);
+    const invitationsVersionRef = useRef(0);
+
+    const identity = useMemo(
+        () => deriveVerifiedSchoolOwnerIdentity(user, expectedTenantId, classification),
+        [user, expectedTenantId, classification]
+    );
+    const verifiedTenantId = identity?.tenantId ?? null;
 
     const showAccountsSection =
         query.statusFilter === 'ALL' || isAccountStatusFilter(query.statusFilter);
     const showInvitationsSection =
         query.statusFilter === 'ALL' || isInvitationStatusFilter(query.statusFilter);
 
-    const normalizedSearch = query.search.trim();
-    const accountsRequestKey =
-        enabled && expectedTenantId && showAccountsSection
-            ? JSON.stringify({
-                  scope: 'accounts',
-                  page: query.accountsPage,
-                  limit: query.limit,
-                  search: normalizedSearch,
-                  role: query.role,
-                  status: query.statusFilter,
-                  expectedTenantId,
-                  reloadCounter,
-              })
-            : null;
+    // Permission-scoped owner keys. `enabled` is derived by the caller from the
+    // effective read permission, so a revoked permission (or a tenant/user change)
+    // deterministically changes or drops the owner key and hides prior data.
+    const accountsOwnerKey = deriveSchoolOwnerKey(
+        identity,
+        enabled && showAccountsSection,
+        'staff-directory.accounts'
+    );
+    const invitationsOwnerKey = deriveSchoolOwnerKey(
+        identity,
+        enabled && showInvitationsSection,
+        'staff-directory.invitations'
+    );
 
-    const invitationsRequestKey =
-        enabled && expectedTenantId && showInvitationsSection
-            ? JSON.stringify({
-                  scope: 'invitations',
-                  page: query.invitationsPage,
-                  limit: query.limit,
-                  search: normalizedSearch,
-                  role: query.role,
-                  status: query.statusFilter,
-                  expectedTenantId,
-                  reloadCounter,
-              })
-            : null;
+    const activeAccountsOwnerRef = useRef<string | null>(accountsOwnerKey);
+    const activeInvitationsOwnerRef = useRef<string | null>(invitationsOwnerKey);
+
+    const normalizedSearch = query.search.trim();
+
+    const accountsRequestKey = accountsOwnerKey
+        ? JSON.stringify({
+              owner: accountsOwnerKey,
+              scope: 'accounts',
+              page: query.accountsPage,
+              limit: query.limit,
+              search: normalizedSearch,
+              role: query.role,
+              status: query.statusFilter,
+              reloadCounter,
+          })
+        : null;
+
+    const invitationsRequestKey = invitationsOwnerKey
+        ? JSON.stringify({
+              owner: invitationsOwnerKey,
+              scope: 'invitations',
+              page: query.invitationsPage,
+              limit: query.limit,
+              search: normalizedSearch,
+              role: query.role,
+              status: query.statusFilter,
+              reloadCounter,
+          })
+        : null;
+
+    // Track the active owner key synchronously on the next commit and invalidate any
+    // in-flight request for the previous owner when it changes.
+    useEffect(() => {
+        activeAccountsOwnerRef.current = accountsOwnerKey;
+        const leavingOwnerKey = accountsOwnerKey;
+        return () => {
+            if (activeAccountsOwnerRef.current === leavingOwnerKey) {
+                activeAccountsOwnerRef.current = null;
+            }
+            accountsVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setAccountsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_ACCOUNTS_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [accountsOwnerKey]);
 
     useEffect(() => {
-        if (!accountsRequestKey && !invitationsRequestKey) {
-            return;
-        }
-        if (!expectedTenantId) {
+        activeInvitationsOwnerRef.current = invitationsOwnerKey;
+        const leavingOwnerKey = invitationsOwnerKey;
+        return () => {
+            if (activeInvitationsOwnerRef.current === leavingOwnerKey) {
+                activeInvitationsOwnerRef.current = null;
+            }
+            invitationsVersionRef.current += 1;
+            if (leavingOwnerKey) {
+                queueMicrotask(() => {
+                    setInvitationsState((prev) =>
+                        prev.ownerKey === leavingOwnerKey ? EMPTY_INVITATIONS_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [invitationsOwnerKey]);
+
+    // Accounts stream — independent from the invitations stream (separate version
+    // refs and abort controllers) so one request never invalidates the other.
+    useEffect(() => {
+        if (!accountsRequestKey || !accountsOwnerKey || !verifiedTenantId) {
             return;
         }
 
         const controller = new AbortController();
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = accountsOwnerKey;
+        const capturedRequest = accountsRequestKey;
+        const currentVersion = ++accountsVersionRef.current;
         const searchParam = normalizedSearch || undefined;
         const roleFilter = query.role || undefined;
 
-        if (accountsRequestKey) {
-            const activeAccountsKey = accountsRequestKey;
-            listSchoolStaffAccounts(
-                {
-                    page: query.accountsPage,
-                    limit: query.limit,
-                    search: searchParam,
-                    role: roleFilter,
-                    status: isAccountStatusFilter(query.statusFilter)
-                        ? query.statusFilter
-                        : undefined,
-                },
-                expectedTenantId,
-                controller.signal
-            )
-                .then((response) => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    setAccounts(response.items);
-                    setAccountsPagination(response.pagination);
-                    setAccountsError(null);
-                    setSettledAccountsKey(activeAccountsKey);
-                })
-                .catch((error: unknown) => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    if (error instanceof ApiError && error.isCancellation) return;
+        listSchoolStaffAccounts(
+            {
+                page: query.accountsPage,
+                limit: query.limit,
+                search: searchParam,
+                role: roleFilter,
+                status: isAccountStatusFilter(query.statusFilter)
+                    ? query.statusFilter
+                    : undefined,
+            },
+            verifiedTenantId,
+            controller.signal
+        )
+            .then((response) => {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeAccountsOwnerRef.current,
+                        capturedOwner,
+                        accountsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
 
-                    setAccounts([]);
-                    setAccountsPagination(null);
-                    setAccountsError({
+                setAccountsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: response.items,
+                    pagination: response.pagination,
+                    error: null,
+                });
+            })
+            .catch((error: unknown) => {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeAccountsOwnerRef.current,
+                        capturedOwner,
+                        accountsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (error instanceof ApiError && error.isCancellation) return;
+
+                setAccountsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: [],
+                    pagination: null,
+                    error: {
                         isBackendUnavailable: isSchoolStaffBackendUnavailableError(error),
                         message:
                             error instanceof Error && error.message
                                 ? error.message
                                 : 'Unable to load school staff accounts.',
-                    });
-                    setSettledAccountsKey(activeAccountsKey);
+                    },
                 });
-        }
-
-        if (invitationsRequestKey) {
-            const activeInvitationsKey = invitationsRequestKey;
-            listSchoolStaffInvitations(
-                {
-                    page: query.invitationsPage,
-                    limit: query.limit,
-                    search: searchParam,
-                    role: roleFilter,
-                    status: isInvitationStatusFilter(query.statusFilter)
-                        ? query.statusFilter
-                        : undefined,
-                },
-                expectedTenantId,
-                controller.signal
-            )
-                .then((response) => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    setInvitations(response.items);
-                    setInvitationsPagination(response.pagination);
-                    setInvitationsError(null);
-                    setSettledInvitationsKey(activeInvitationsKey);
-                })
-                .catch((error: unknown) => {
-                    if (currentVersion !== requestVersionRef.current) return;
-                    if (error instanceof ApiError && error.isCancellation) return;
-
-                    setInvitations([]);
-                    setInvitationsPagination(null);
-                    setInvitationsError({
-                        isBackendUnavailable: isSchoolStaffBackendUnavailableError(error),
-                        message:
-                            error instanceof Error && error.message
-                                ? error.message
-                                : 'Unable to load staff invitations.',
-                    });
-                    setSettledInvitationsKey(activeInvitationsKey);
-                });
-        }
+            });
 
         return () => {
             controller.abort();
         };
     }, [
         accountsRequestKey,
-        invitationsRequestKey,
-        expectedTenantId,
+        accountsOwnerKey,
+        verifiedTenantId,
         normalizedSearch,
         query.accountsPage,
+        query.limit,
+        query.role,
+        query.statusFilter,
+    ]);
+
+    // Invitations stream — independent from the accounts stream.
+    useEffect(() => {
+        if (!invitationsRequestKey || !invitationsOwnerKey || !verifiedTenantId) {
+            return;
+        }
+
+        const controller = new AbortController();
+        const capturedOwner = invitationsOwnerKey;
+        const capturedRequest = invitationsRequestKey;
+        const currentVersion = ++invitationsVersionRef.current;
+        const searchParam = normalizedSearch || undefined;
+        const roleFilter = query.role || undefined;
+
+        listSchoolStaffInvitations(
+            {
+                page: query.invitationsPage,
+                limit: query.limit,
+                search: searchParam,
+                role: roleFilter,
+                status: isInvitationStatusFilter(query.statusFilter)
+                    ? query.statusFilter
+                    : undefined,
+            },
+            verifiedTenantId,
+            controller.signal
+        )
+            .then((response) => {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeInvitationsOwnerRef.current,
+                        capturedOwner,
+                        invitationsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+
+                setInvitationsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: response.items,
+                    pagination: response.pagination,
+                    error: null,
+                });
+            })
+            .catch((error: unknown) => {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeInvitationsOwnerRef.current,
+                        capturedOwner,
+                        invitationsVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                if (error instanceof ApiError && error.isCancellation) return;
+
+                setInvitationsState({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    items: [],
+                    pagination: null,
+                    error: {
+                        isBackendUnavailable: isSchoolStaffBackendUnavailableError(error),
+                        message:
+                            error instanceof Error && error.message
+                                ? error.message
+                                : 'Unable to load staff invitations.',
+                    },
+                });
+            });
+
+        return () => {
+            controller.abort();
+        };
+    }, [
+        invitationsRequestKey,
+        invitationsOwnerKey,
+        verifiedTenantId,
+        normalizedSearch,
         query.invitationsPage,
         query.limit,
         query.role,
@@ -205,26 +377,64 @@ export function useSchoolStaffDirectory(
     ]);
 
     const reloadDirectory = useCallback(() => {
+        if (!activeAccountsOwnerRef.current && !activeInvitationsOwnerRef.current) return;
         setReloadCounter((count) => count + 1);
     }, []);
 
+    // Externally provided setters (used after successful mutations) only mutate the
+    // stream when it still belongs to the currently active owner, so a mutation
+    // result can never update another owner's state.
+    const setAccounts = useCallback<Dispatch<SetStateAction<SchoolStaffAccount[]>>>((updater) => {
+        setAccountsState((prev) => {
+            const activeOwner = activeAccountsOwnerRef.current;
+            if (!activeOwner || prev.ownerKey !== activeOwner) {
+                return prev;
+            }
+            const nextItems = typeof updater === 'function' ? updater(prev.items) : updater;
+            return { ...prev, items: nextItems };
+        });
+    }, []);
+
+    const setInvitations = useCallback<Dispatch<SetStateAction<SchoolStaffInvitation[]>>>(
+        (updater) => {
+            setInvitationsState((prev) => {
+                const activeOwner = activeInvitationsOwnerRef.current;
+                if (!activeOwner || prev.ownerKey !== activeOwner) {
+                    return prev;
+                }
+                const nextItems = typeof updater === 'function' ? updater(prev.items) : updater;
+                return { ...prev, items: nextItems };
+            });
+        },
+        []
+    );
+
+    // Synchronous return-value gating: only surface a stream that is owned by the
+    // active owner key, so no stale render can expose a previous owner's data.
+    const isAccountsOwned =
+        Boolean(accountsOwnerKey) && accountsState.ownerKey === accountsOwnerKey;
+    const isInvitationsOwned =
+        Boolean(invitationsOwnerKey) && invitationsState.ownerKey === invitationsOwnerKey;
+
     const accountsLoading =
-        Boolean(accountsRequestKey) && settledAccountsKey !== accountsRequestKey;
+        Boolean(accountsRequestKey) &&
+        !(isAccountsOwned && accountsState.requestKey === accountsRequestKey);
     const invitationsLoading =
-        Boolean(invitationsRequestKey) && settledInvitationsKey !== invitationsRequestKey;
+        Boolean(invitationsRequestKey) &&
+        !(isInvitationsOwned && invitationsState.requestKey === invitationsRequestKey);
 
     return {
-        accounts: showAccountsSection && enabled ? accounts : [],
+        accounts: isAccountsOwned ? accountsState.items : [],
         setAccounts,
-        accountsPagination: showAccountsSection && enabled ? accountsPagination : null,
+        accountsPagination: isAccountsOwned ? accountsState.pagination : null,
         accountsLoading,
-        accountsError: showAccountsSection && enabled ? accountsError : null,
+        accountsError: isAccountsOwned ? accountsState.error : null,
         showAccountsSection,
-        invitations: showInvitationsSection && enabled ? invitations : [],
+        invitations: isInvitationsOwned ? invitationsState.items : [],
         setInvitations,
-        invitationsPagination: showInvitationsSection && enabled ? invitationsPagination : null,
+        invitationsPagination: isInvitationsOwned ? invitationsState.pagination : null,
         invitationsLoading,
-        invitationsError: showInvitationsSection && enabled ? invitationsError : null,
+        invitationsError: isInvitationsOwned ? invitationsState.error : null,
         showInvitationsSection,
         reloadDirectory,
     };

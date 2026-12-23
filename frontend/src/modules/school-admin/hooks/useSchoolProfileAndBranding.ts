@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTenantContext } from '../../../app/providers/TenantProvider';
 import { useTheme } from '../../../app/providers/ThemeProvider';
+import { useAuth } from '../../../hooks/useAuth';
 import { ApiError } from '../../../services/api/api-error';
+import {
+    deriveSchoolOwnerKey,
+    deriveVerifiedSchoolOwnerIdentity,
+    shouldCommitScopedOwnerResponse,
+} from '../../../utils/school-owner-scope';
 import {
     areSchoolProfileFormValuesEqual,
     mapBackendProfileValidationErrors,
@@ -38,48 +45,123 @@ export interface SectionMutationError {
     isBackendUnavailable: boolean;
 }
 
+interface ScopedProfileStreamState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    savedProfile: SchoolProfile | null;
+    profileForm: SchoolProfileFormValues | null;
+    profileFieldErrors: SchoolProfileFieldErrors;
+    loadError: SectionFetchError | null;
+    isSaving: boolean;
+    saveError: SectionMutationError | null;
+    saveNotice: string | null;
+}
+
+interface ScopedBrandingStreamState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    savedBranding: SchoolBrandingRecord | null;
+    brandingForm: SchoolBrandingFormValues | null;
+    brandingFieldErrors: SchoolBrandingFieldErrors;
+    loadError: SectionFetchError | null;
+    isSaving: boolean;
+    saveError: SectionMutationError | null;
+    saveNotice: string | null;
+    pendingLogoFile: File | null;
+    pendingLogoPreviewUrl: string | null;
+    removeLogoRequested: boolean;
+    pendingFaviconFile: File | null;
+    pendingFaviconPreviewUrl: string | null;
+    removeFaviconRequested: boolean;
+}
+
+const EMPTY_PROFILE_FIELD_ERRORS: SchoolProfileFieldErrors = {};
+const EMPTY_BRANDING_FIELD_ERRORS: SchoolBrandingFieldErrors = {};
+
+const EMPTY_PROFILE_STREAM_STATE: ScopedProfileStreamState = {
+    ownerKey: null,
+    requestKey: null,
+    savedProfile: null,
+    profileForm: null,
+    profileFieldErrors: EMPTY_PROFILE_FIELD_ERRORS,
+    loadError: null,
+    isSaving: false,
+    saveError: null,
+    saveNotice: null,
+};
+
+const EMPTY_BRANDING_STREAM_STATE: ScopedBrandingStreamState = {
+    ownerKey: null,
+    requestKey: null,
+    savedBranding: null,
+    brandingForm: null,
+    brandingFieldErrors: EMPTY_BRANDING_FIELD_ERRORS,
+    loadError: null,
+    isSaving: false,
+    saveError: null,
+    saveNotice: null,
+    pendingLogoFile: null,
+    pendingLogoPreviewUrl: null,
+    removeLogoRequested: false,
+    pendingFaviconFile: null,
+    pendingFaviconPreviewUrl: null,
+    removeFaviconRequested: false,
+};
+
+function isAbortOrCancellation(error: unknown, signal: AbortSignal): boolean {
+    return (
+        signal.aborted ||
+        (error instanceof ApiError && error.isCancellation) ||
+        (error as { name?: string } | null)?.name === 'AbortError'
+    );
+}
+
 export function useSchoolProfileAndBranding(
     tenantId: string | null,
     enabled: boolean,
     canUpdateProfile: boolean,
     canUpdateBranding: boolean
 ) {
+    const { user } = useAuth();
+    const { classification } = useTenantContext();
     const { applyVerifiedSchoolTheme } = useTheme();
+
+    const identity = useMemo(
+        () => deriveVerifiedSchoolOwnerIdentity(user, tenantId, classification),
+        [user, tenantId, classification]
+    );
+    const verifiedTenantId = identity?.tenantId ?? null;
+
+    const profileReadOwnerKey = deriveSchoolOwnerKey(identity, enabled, 'school-profile.read');
+    const brandingReadOwnerKey = deriveSchoolOwnerKey(identity, enabled, 'school-branding.read');
+    const profileUpdateOwnerKey = deriveSchoolOwnerKey(
+        identity,
+        enabled && canUpdateProfile,
+        'school-profile.update'
+    );
+    const brandingUpdateOwnerKey = deriveSchoolOwnerKey(
+        identity,
+        enabled && canUpdateBranding,
+        'school-branding.update'
+    );
 
     const [reloadCounter, setReloadCounter] = useState(0);
 
-    // Profile state
-    const [savedProfile, setSavedProfile] = useState<SchoolProfile | null>(null);
-    const [profileForm, setProfileForm] = useState<SchoolProfileFormValues | null>(null);
-    const [profileFieldErrors, setProfileFieldErrors] = useState<SchoolProfileFieldErrors>({});
-    const [profileLoadError, setProfileLoadError] = useState<SectionFetchError | null>(null);
-    const [settledProfileKey, setSettledProfileKey] = useState<string | null>(null);
-    const [isSavingProfile, setIsSavingProfile] = useState(false);
-    const [profileSaveError, setProfileSaveError] = useState<SectionMutationError | null>(null);
-    const [profileSaveNotice, setProfileSaveNotice] = useState<string | null>(null);
+    const [profileState, setProfileState] = useState<ScopedProfileStreamState>(
+        EMPTY_PROFILE_STREAM_STATE
+    );
+    const [brandingState, setBrandingState] = useState<ScopedBrandingStreamState>(
+        EMPTY_BRANDING_STREAM_STATE
+    );
 
-    // Branding state
-    const [savedBranding, setSavedBranding] = useState<SchoolBrandingRecord | null>(null);
-    const [brandingForm, setBrandingForm] = useState<SchoolBrandingFormValues | null>(null);
-    const [brandingFieldErrors, setBrandingFieldErrors] = useState<SchoolBrandingFieldErrors>({});
-    const [brandingLoadError, setBrandingLoadError] = useState<SectionFetchError | null>(null);
-    const [settledBrandingKey, setSettledBrandingKey] = useState<string | null>(null);
-    const [isSavingBranding, setIsSavingBranding] = useState(false);
-    const [brandingSaveError, setBrandingSaveError] = useState<SectionMutationError | null>(null);
-    const [brandingSaveNotice, setBrandingSaveNotice] = useState<string | null>(null);
-
-    // Pending local asset files & previews (object URLs always revoked safely)
-    const [pendingLogoFile, setPendingLogoFile] = useState<File | null>(null);
-    const [pendingLogoPreviewUrl, setPendingLogoPreviewUrl] = useState<string | null>(null);
-    const [removeLogoRequested, setRemoveLogoRequested] = useState(false);
-
-    const [pendingFaviconFile, setPendingFaviconFile] = useState<File | null>(null);
-    const [pendingFaviconPreviewUrl, setPendingFaviconPreviewUrl] = useState<string | null>(null);
-    const [removeFaviconRequested, setRemoveFaviconRequested] = useState(false);
-
-    const requestVersionRef = useRef(0);
-    const isSavingProfileRef = useRef(false);
-    const isSavingBrandingRef = useRef(false);
+    const profileVersionRef = useRef(0);
+    const brandingVersionRef = useRef(0);
+    const activeProfileReadOwnerRef = useRef<string | null>(null);
+    const activeBrandingReadOwnerRef = useRef<string | null>(null);
+    const activeProfileUpdateOwnerRef = useRef<string | null>(null);
+    const activeBrandingUpdateOwnerRef = useRef<string | null>(null);
+    const inFlightSaveProfileOwnerRef = useRef<string | null>(null);
+    const inFlightSaveBrandingOwnerRef = useRef<string | null>(null);
     const logoObjectUrlRef = useRef<string | null>(null);
     const faviconObjectUrlRef = useRef<string | null>(null);
 
@@ -104,122 +186,325 @@ export function useSchoolProfileAndBranding(
         };
     }, [revokeLogoPreviewUrl, revokeFaviconPreviewUrl]);
 
-    const activeLoadKey =
-        enabled && tenantId ? `${tenantId}:${reloadCounter}` : null;
+    useEffect(() => {
+        activeProfileReadOwnerRef.current = profileReadOwnerKey;
+        return () => {
+            if (activeProfileReadOwnerRef.current === profileReadOwnerKey) {
+                activeProfileReadOwnerRef.current = null;
+            }
+            profileVersionRef.current += 1;
+            if (profileReadOwnerKey) {
+                if (inFlightSaveProfileOwnerRef.current === profileReadOwnerKey) {
+                    inFlightSaveProfileOwnerRef.current = null;
+                }
+                queueMicrotask(() => {
+                    setProfileState((prev) =>
+                        prev.ownerKey === profileReadOwnerKey ? EMPTY_PROFILE_STREAM_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [profileReadOwnerKey]);
 
     useEffect(() => {
-        if (!activeLoadKey || !tenantId) {
+        activeBrandingReadOwnerRef.current = brandingReadOwnerKey;
+        return () => {
+            if (activeBrandingReadOwnerRef.current === brandingReadOwnerKey) {
+                activeBrandingReadOwnerRef.current = null;
+            }
+            brandingVersionRef.current += 1;
+            revokeLogoPreviewUrl();
+            revokeFaviconPreviewUrl();
+            if (brandingReadOwnerKey) {
+                if (inFlightSaveBrandingOwnerRef.current === brandingReadOwnerKey) {
+                    inFlightSaveBrandingOwnerRef.current = null;
+                }
+                queueMicrotask(() => {
+                    setBrandingState((prev) =>
+                        prev.ownerKey === brandingReadOwnerKey ? EMPTY_BRANDING_STREAM_STATE : prev
+                    );
+                });
+            }
+        };
+    }, [brandingReadOwnerKey, revokeFaviconPreviewUrl, revokeLogoPreviewUrl]);
+
+    useEffect(() => {
+        activeProfileUpdateOwnerRef.current = profileUpdateOwnerKey;
+        return () => {
+            if (activeProfileUpdateOwnerRef.current === profileUpdateOwnerKey) {
+                activeProfileUpdateOwnerRef.current = null;
+            }
+        };
+    }, [profileUpdateOwnerKey]);
+
+    useEffect(() => {
+        activeBrandingUpdateOwnerRef.current = brandingUpdateOwnerKey;
+        return () => {
+            if (activeBrandingUpdateOwnerRef.current === brandingUpdateOwnerKey) {
+                activeBrandingUpdateOwnerRef.current = null;
+            }
+            if (!brandingUpdateOwnerKey) {
+                revokeLogoPreviewUrl();
+                revokeFaviconPreviewUrl();
+            }
+        };
+    }, [brandingUpdateOwnerKey, revokeFaviconPreviewUrl, revokeLogoPreviewUrl]);
+
+    const profileLoadKey = profileReadOwnerKey ? `${profileReadOwnerKey}:${reloadCounter}` : null;
+    const brandingLoadKey = brandingReadOwnerKey ? `${brandingReadOwnerKey}:${reloadCounter}` : null;
+
+    // Stream 1: School Profile (`GET /school/profile`)
+    useEffect(() => {
+        if (!profileLoadKey || !profileReadOwnerKey || !verifiedTenantId) {
             return;
         }
 
         const controller = new AbortController();
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = profileReadOwnerKey;
+        const capturedRequest = profileLoadKey;
+        const capturedTenantId = verifiedTenantId;
+        const currentVersion = ++profileVersionRef.current;
 
-        getSchoolProfile(tenantId, controller.signal)
+        getSchoolProfile(capturedTenantId, controller.signal)
             .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setSavedProfile(response.profile);
-                setProfileForm(toSchoolProfileFormValues(response.profile));
-                setProfileFieldErrors({});
-                setProfileLoadError(null);
-                setProfileSaveError(null);
-                applyVerifiedSchoolTheme(tenantId, {
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeProfileReadOwnerRef.current,
+                        capturedOwner,
+                        profileVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setProfileState((prev) => ({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    savedProfile: response.profile,
+                    profileForm: toSchoolProfileFormValues(response.profile),
+                    profileFieldErrors: EMPTY_PROFILE_FIELD_ERRORS,
+                    loadError: null,
+                    isSaving: prev.ownerKey === capturedOwner ? prev.isSaving : false,
+                    saveError: null,
+                    saveNotice: prev.ownerKey === capturedOwner ? prev.saveNotice : null,
+                }));
+                applyVerifiedSchoolTheme(capturedTenantId, {
                     identity: { name: response.profile.identity.name },
                 });
-                setSettledProfileKey(activeLoadKey);
             })
             .catch((error: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeProfileReadOwnerRef.current,
+                        capturedOwner,
+                        profileVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
 
-                setSavedProfile(null);
-                setProfileForm(null);
-                setProfileLoadError({
-                    isBackendUnavailable: isSchoolProfileBackendUnavailableError(error),
-                    message:
-                        error instanceof Error && error.message
-                            ? error.message
-                            : 'Unable to load school profile.',
-                });
-                setSettledProfileKey(activeLoadKey);
+                setProfileState((prev) => ({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    savedProfile: null,
+                    profileForm: null,
+                    profileFieldErrors: EMPTY_PROFILE_FIELD_ERRORS,
+                    loadError: {
+                        isBackendUnavailable: isSchoolProfileBackendUnavailableError(error),
+                        message:
+                            error instanceof Error && error.message
+                                ? error.message
+                                : 'Unable to load school profile.',
+                    },
+                    isSaving: prev.ownerKey === capturedOwner ? prev.isSaving : false,
+                    saveError: prev.ownerKey === capturedOwner ? prev.saveError : null,
+                    saveNotice: prev.ownerKey === capturedOwner ? prev.saveNotice : null,
+                }));
             });
 
-        getSchoolBranding(tenantId, controller.signal)
+        return () => {
+            controller.abort();
+        };
+    }, [profileLoadKey, profileReadOwnerKey, verifiedTenantId, applyVerifiedSchoolTheme]);
+
+    // Stream 2: School Branding (`GET /school/branding`) — independent from Profile stream
+    useEffect(() => {
+        if (!brandingLoadKey || !brandingReadOwnerKey || !verifiedTenantId) {
+            return;
+        }
+
+        const controller = new AbortController();
+        const capturedOwner = brandingReadOwnerKey;
+        const capturedRequest = brandingLoadKey;
+        const capturedTenantId = verifiedTenantId;
+        const currentVersion = ++brandingVersionRef.current;
+
+        getSchoolBranding(capturedTenantId, controller.signal)
             .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setSavedBranding(response.branding);
-                setBrandingForm(toSchoolBrandingFormValues(response.branding));
-                setBrandingFieldErrors({});
-                setBrandingLoadError(null);
-                setBrandingSaveError(null);
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeBrandingReadOwnerRef.current,
+                        capturedOwner,
+                        brandingVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
 
                 revokeLogoPreviewUrl();
                 revokeFaviconPreviewUrl();
-                setPendingLogoFile(null);
-                setPendingLogoPreviewUrl(null);
-                setRemoveLogoRequested(false);
-                setPendingFaviconFile(null);
-                setPendingFaviconPreviewUrl(null);
-                setRemoveFaviconRequested(false);
 
-                applyVerifiedSchoolTheme(tenantId, {
+                setBrandingState((prev) => ({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    savedBranding: response.branding,
+                    brandingForm: toSchoolBrandingFormValues(response.branding),
+                    brandingFieldErrors: EMPTY_BRANDING_FIELD_ERRORS,
+                    loadError: null,
+                    isSaving: prev.ownerKey === capturedOwner ? prev.isSaving : false,
+                    saveError: null,
+                    saveNotice: prev.ownerKey === capturedOwner ? prev.saveNotice : null,
+                    pendingLogoFile: null,
+                    pendingLogoPreviewUrl: null,
+                    removeLogoRequested: false,
+                    pendingFaviconFile: null,
+                    pendingFaviconPreviewUrl: null,
+                    removeFaviconRequested: false,
+                }));
+
+                applyVerifiedSchoolTheme(capturedTenantId, {
                     identity: {
                         logoUrl: response.branding.logoUrl ?? undefined,
                         faviconUrl: response.branding.faviconUrl ?? undefined,
                     },
                     branding: response.branding.branding,
                 });
-                setSettledBrandingKey(activeLoadKey);
             })
             .catch((error: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                if (error instanceof ApiError && error.isCancellation) return;
+                if (isAbortOrCancellation(error, controller.signal)) return;
+                if (
+                    !shouldCommitScopedOwnerResponse(
+                        activeBrandingReadOwnerRef.current,
+                        capturedOwner,
+                        brandingVersionRef.current,
+                        currentVersion,
+                        controller.signal.aborted
+                    )
+                ) {
+                    return;
+                }
 
-                setSavedBranding(null);
-                setBrandingForm(null);
-                setBrandingLoadError({
-                    isBackendUnavailable: isSchoolProfileBackendUnavailableError(error),
-                    message:
-                        error instanceof Error && error.message
-                            ? error.message
-                            : 'Unable to load school branding.',
-                });
-                setSettledBrandingKey(activeLoadKey);
+                setBrandingState((prev) => ({
+                    ownerKey: capturedOwner,
+                    requestKey: capturedRequest,
+                    savedBranding: null,
+                    brandingForm: null,
+                    brandingFieldErrors: EMPTY_BRANDING_FIELD_ERRORS,
+                    loadError: {
+                        isBackendUnavailable: isSchoolProfileBackendUnavailableError(error),
+                        message:
+                            error instanceof Error && error.message
+                                ? error.message
+                                : 'Unable to load school branding.',
+                    },
+                    isSaving: prev.ownerKey === capturedOwner ? prev.isSaving : false,
+                    saveError: prev.ownerKey === capturedOwner ? prev.saveError : null,
+                    saveNotice: prev.ownerKey === capturedOwner ? prev.saveNotice : null,
+                    pendingLogoFile: prev.ownerKey === capturedOwner ? prev.pendingLogoFile : null,
+                    pendingLogoPreviewUrl:
+                        prev.ownerKey === capturedOwner ? prev.pendingLogoPreviewUrl : null,
+                    removeLogoRequested:
+                        prev.ownerKey === capturedOwner ? prev.removeLogoRequested : false,
+                    pendingFaviconFile:
+                        prev.ownerKey === capturedOwner ? prev.pendingFaviconFile : null,
+                    pendingFaviconPreviewUrl:
+                        prev.ownerKey === capturedOwner ? prev.pendingFaviconPreviewUrl : null,
+                    removeFaviconRequested:
+                        prev.ownerKey === capturedOwner ? prev.removeFaviconRequested : false,
+                }));
             });
 
         return () => {
             controller.abort();
         };
     }, [
-        activeLoadKey,
-        tenantId,
+        brandingLoadKey,
+        brandingReadOwnerKey,
+        verifiedTenantId,
         applyVerifiedSchoolTheme,
         revokeLogoPreviewUrl,
         revokeFaviconPreviewUrl,
     ]);
 
-    const isLoadingProfile =
-        Boolean(activeLoadKey) && settledProfileKey !== activeLoadKey;
-    const isLoadingBranding =
-        Boolean(activeLoadKey) && settledBrandingKey !== activeLoadKey;
+    const isProfileOwned = Boolean(
+        profileReadOwnerKey && profileState.ownerKey === profileReadOwnerKey
+    );
+    const isBrandingOwned = Boolean(
+        brandingReadOwnerKey && brandingState.ownerKey === brandingReadOwnerKey
+    );
+    const canMutateProfile = isProfileOwned && Boolean(profileUpdateOwnerKey);
+    const canMutateBranding = isBrandingOwned && Boolean(brandingUpdateOwnerKey);
+
+    const savedProfile = isProfileOwned ? profileState.savedProfile : null;
+    const profileForm = isProfileOwned ? profileState.profileForm : null;
+    const profileFieldErrors = canMutateProfile
+        ? profileState.profileFieldErrors
+        : EMPTY_PROFILE_FIELD_ERRORS;
+    const profileLoadError = isProfileOwned ? profileState.loadError : null;
+    const isSavingProfile = canMutateProfile ? profileState.isSaving : false;
+    const profileSaveError = canMutateProfile ? profileState.saveError : null;
+    const profileSaveNotice = canMutateProfile ? profileState.saveNotice : null;
+
+    const savedBranding = isBrandingOwned ? brandingState.savedBranding : null;
+    const brandingForm = isBrandingOwned ? brandingState.brandingForm : null;
+    const brandingFieldErrors = canMutateBranding
+        ? brandingState.brandingFieldErrors
+        : EMPTY_BRANDING_FIELD_ERRORS;
+    const brandingLoadError = isBrandingOwned ? brandingState.loadError : null;
+    const isSavingBranding = canMutateBranding ? brandingState.isSaving : false;
+    const brandingSaveError = canMutateBranding ? brandingState.saveError : null;
+    const brandingSaveNotice = canMutateBranding ? brandingState.saveNotice : null;
+    const pendingLogoFile = canMutateBranding ? brandingState.pendingLogoFile : null;
+    const pendingLogoPreviewUrl = canMutateBranding ? brandingState.pendingLogoPreviewUrl : null;
+    const removeLogoRequested = canMutateBranding ? brandingState.removeLogoRequested : false;
+    const pendingFaviconFile = canMutateBranding ? brandingState.pendingFaviconFile : null;
+    const pendingFaviconPreviewUrl = canMutateBranding
+        ? brandingState.pendingFaviconPreviewUrl
+        : null;
+    const removeFaviconRequested = canMutateBranding ? brandingState.removeFaviconRequested : false;
+
+    const isLoadingProfile = Boolean(
+        profileLoadKey && !(isProfileOwned && profileState.requestKey === profileLoadKey)
+    );
+    const isLoadingBranding = Boolean(
+        brandingLoadKey && !(isBrandingOwned && brandingState.requestKey === brandingLoadKey)
+    );
 
     const hasUnsavedProfileChanges = Boolean(
-        savedProfile &&
+        canMutateProfile &&
+            savedProfile &&
             profileForm &&
             !areSchoolProfileFormValuesEqual(profileForm, savedProfile)
     );
 
     const hasUnsavedBrandingChanges = Boolean(
-        pendingLogoFile ||
-            pendingFaviconFile ||
-            removeLogoRequested ||
-            removeFaviconRequested ||
-            (savedBranding &&
-                brandingForm &&
-                (toSchoolBrandingFormValues(savedBranding).primaryColor !==
-                    brandingForm.primaryColor.trim().toUpperCase() ||
-                    toSchoolBrandingFormValues(savedBranding).secondaryColor !==
-                        brandingForm.secondaryColor.trim().toUpperCase()))
+        canMutateBranding &&
+            (pendingLogoFile ||
+                pendingFaviconFile ||
+                removeLogoRequested ||
+                removeFaviconRequested ||
+                (savedBranding &&
+                    brandingForm &&
+                    (toSchoolBrandingFormValues(savedBranding).primaryColor !==
+                        brandingForm.primaryColor.trim().toUpperCase() ||
+                        toSchoolBrandingFormValues(savedBranding).secondaryColor !==
+                            brandingForm.secondaryColor.trim().toUpperCase())))
     );
 
     const updateProfileField = useCallback(
@@ -227,207 +512,416 @@ export function useSchoolProfileAndBranding(
             field: K,
             value: SchoolProfileFormValues[K]
         ) => {
-            if (!canUpdateProfile) return;
-            setProfileSaveNotice(null);
-            setProfileSaveError(null);
-            setProfileForm((prev) => (prev ? { ...prev, [field]: value } : prev));
-            setProfileFieldErrors((prev) =>
-                prev[field] ? { ...prev, [field]: undefined } : prev
-            );
+            if (!profileReadOwnerKey || !profileUpdateOwnerKey) return;
+            const capturedOwner = profileReadOwnerKey;
+            setProfileState((prev) => {
+                if (prev.ownerKey !== capturedOwner) return prev;
+                return {
+                    ...prev,
+                    saveNotice: null,
+                    saveError: null,
+                    profileForm: prev.profileForm
+                        ? { ...prev.profileForm, [field]: value }
+                        : prev.profileForm,
+                    profileFieldErrors: prev.profileFieldErrors[field]
+                        ? { ...prev.profileFieldErrors, [field]: undefined }
+                        : prev.profileFieldErrors,
+                };
+            });
         },
-        [canUpdateProfile]
+        [profileReadOwnerKey, profileUpdateOwnerKey]
     );
 
     const cancelProfileChanges = useCallback(() => {
-        if (!savedProfile) return;
-        setProfileForm(toSchoolProfileFormValues(savedProfile));
-        setProfileFieldErrors({});
-        setProfileSaveError(null);
-        setProfileSaveNotice(null);
-    }, [savedProfile]);
+        if (!profileReadOwnerKey) return;
+        const capturedOwner = profileReadOwnerKey;
+        setProfileState((prev) => {
+            if (prev.ownerKey !== capturedOwner || !prev.savedProfile) return prev;
+            return {
+                ...prev,
+                profileForm: toSchoolProfileFormValues(prev.savedProfile),
+                profileFieldErrors: EMPTY_PROFILE_FIELD_ERRORS,
+                saveError: null,
+                saveNotice: null,
+            };
+        });
+    }, [profileReadOwnerKey]);
 
     const saveProfile = useCallback(async () => {
         if (
-            !enabled ||
-            !tenantId ||
-            !canUpdateProfile ||
+            !profileReadOwnerKey ||
+            !profileUpdateOwnerKey ||
+            !verifiedTenantId ||
             !profileForm ||
-            isSavingProfileRef.current ||
+            inFlightSaveProfileOwnerRef.current === profileReadOwnerKey ||
             isSavingProfile
         ) {
             return;
         }
 
-        setProfileSaveError(null);
-        setProfileSaveNotice(null);
+        const capturedReadOwner = profileReadOwnerKey;
+        const capturedUpdateOwner = profileUpdateOwnerKey;
+        const capturedTenantId = verifiedTenantId;
+        const capturedVersion = profileVersionRef.current;
+
+        setProfileState((prev) =>
+            prev.ownerKey === capturedReadOwner
+                ? { ...prev, saveError: null, saveNotice: null }
+                : prev
+        );
 
         const validation = validateSchoolProfileForm(profileForm);
         if (!validation.valid) {
-            setProfileFieldErrors(validation.fieldErrors);
+            setProfileState((prev) =>
+                prev.ownerKey === capturedReadOwner
+                    ? { ...prev, profileFieldErrors: validation.fieldErrors }
+                    : prev
+            );
             return;
         }
-        setProfileFieldErrors({});
+        setProfileState((prev) =>
+            prev.ownerKey === capturedReadOwner
+                ? { ...prev, profileFieldErrors: EMPTY_PROFILE_FIELD_ERRORS }
+                : prev
+        );
 
-        isSavingProfileRef.current = true;
-        setIsSavingProfile(true);
+        inFlightSaveProfileOwnerRef.current = capturedReadOwner;
+        setProfileState((prev) =>
+            prev.ownerKey === capturedReadOwner ? { ...prev, isSaving: true } : prev
+        );
 
         try {
-            const response = await updateSchoolProfile(validation.payload, tenantId);
-            setSavedProfile(response.profile);
-            setProfileForm(toSchoolProfileFormValues(response.profile));
-            setProfileSaveNotice(
-                response.message || 'School profile information saved successfully.'
+            const response = await updateSchoolProfile(validation.payload, capturedTenantId);
+            if (
+                !shouldCommitScopedOwnerResponse(
+                    activeProfileReadOwnerRef.current,
+                    capturedReadOwner,
+                    profileVersionRef.current,
+                    capturedVersion,
+                    false
+                ) ||
+                activeProfileUpdateOwnerRef.current !== capturedUpdateOwner
+            ) {
+                return;
+            }
+            setProfileState((prev) =>
+                prev.ownerKey === capturedReadOwner
+                    ? {
+                          ...prev,
+                          savedProfile: response.profile,
+                          profileForm: toSchoolProfileFormValues(response.profile),
+                          saveNotice:
+                              response.message || 'School profile information saved successfully.',
+                          saveError: null,
+                      }
+                    : prev
             );
-            applyVerifiedSchoolTheme(tenantId, {
+            applyVerifiedSchoolTheme(capturedTenantId, {
                 identity: { name: response.profile.identity.name },
             });
         } catch (error: unknown) {
-            if (error instanceof ApiError && error.validationErrors) {
-                setProfileFieldErrors(mapBackendProfileValidationErrors(error.validationErrors));
+            if (
+                !shouldCommitScopedOwnerResponse(
+                    activeProfileReadOwnerRef.current,
+                    capturedReadOwner,
+                    profileVersionRef.current,
+                    capturedVersion,
+                    false
+                ) ||
+                activeProfileUpdateOwnerRef.current !== capturedUpdateOwner
+            ) {
+                return;
             }
             const unavailable = isSchoolProfileBackendUnavailableError(error);
-            setProfileSaveError({
-                isBackendUnavailable: unavailable,
-                message: unavailable
-                    ? 'School profile save endpoint (PUT /api/school/profile) is pending backend implementation. No changes were saved.'
-                    : error instanceof Error && error.message
-                      ? error.message
-                      : 'Unable to save school profile.',
+            setProfileState((prev) => {
+                if (prev.ownerKey !== capturedReadOwner) return prev;
+                return {
+                    ...prev,
+                    profileFieldErrors:
+                        error instanceof ApiError && error.validationErrors
+                            ? mapBackendProfileValidationErrors(error.validationErrors)
+                            : prev.profileFieldErrors,
+                    saveError: {
+                        isBackendUnavailable: unavailable,
+                        message: unavailable
+                            ? 'School profile save endpoint (PUT /api/school/profile) is pending backend implementation. No changes were saved.'
+                            : error instanceof Error && error.message
+                              ? error.message
+                              : 'Unable to save school profile.',
+                    },
+                };
             });
         } finally {
-            isSavingProfileRef.current = false;
-            setIsSavingProfile(false);
+            if (inFlightSaveProfileOwnerRef.current === capturedReadOwner) {
+                inFlightSaveProfileOwnerRef.current = null;
+            }
+            setProfileState((prev) =>
+                prev.ownerKey === capturedReadOwner ? { ...prev, isSaving: false } : prev
+            );
         }
-    }, [enabled, tenantId, canUpdateProfile, profileForm, isSavingProfile, applyVerifiedSchoolTheme]);
+    }, [
+        applyVerifiedSchoolTheme,
+        isSavingProfile,
+        profileForm,
+        profileReadOwnerKey,
+        profileUpdateOwnerKey,
+        verifiedTenantId,
+    ]);
 
     const updateBrandingField = useCallback(
         (field: 'primaryColor' | 'secondaryColor', value: string) => {
-            if (!canUpdateBranding) return;
-            setBrandingSaveNotice(null);
-            setBrandingSaveError(null);
-            setBrandingForm((prev) => (prev ? { ...prev, [field]: value } : prev));
-            setBrandingFieldErrors((prev) =>
-                prev[field] ? { ...prev, [field]: undefined } : prev
-            );
+            if (!brandingReadOwnerKey || !brandingUpdateOwnerKey) return;
+            const capturedOwner = brandingReadOwnerKey;
+            setBrandingState((prev) => {
+                if (prev.ownerKey !== capturedOwner) return prev;
+                return {
+                    ...prev,
+                    saveNotice: null,
+                    saveError: null,
+                    brandingForm: prev.brandingForm
+                        ? { ...prev.brandingForm, [field]: value }
+                        : prev.brandingForm,
+                    brandingFieldErrors: prev.brandingFieldErrors[field]
+                        ? { ...prev.brandingFieldErrors, [field]: undefined }
+                        : prev.brandingFieldErrors,
+                };
+            });
         },
-        [canUpdateBranding]
+        [brandingReadOwnerKey, brandingUpdateOwnerKey]
     );
 
     const selectBrandAssetFile = useCallback(
         (kind: 'logo' | 'favicon', file: File | null) => {
-            if (!canUpdateBranding || !file) return;
-
-            setBrandingSaveNotice(null);
-            setBrandingSaveError(null);
+            if (!brandingReadOwnerKey || !brandingUpdateOwnerKey || !file) return;
+            const capturedOwner = brandingReadOwnerKey;
 
             const fileError = validateBrandAssetFile(file, kind);
             if (fileError) {
-                setBrandingFieldErrors((prev) => ({ ...prev, [kind]: fileError }));
+                setBrandingState((prev) =>
+                    prev.ownerKey === capturedOwner
+                        ? {
+                              ...prev,
+                              saveNotice: null,
+                              saveError: null,
+                              brandingFieldErrors: { ...prev.brandingFieldErrors, [kind]: fileError },
+                          }
+                        : prev
+                );
                 return;
             }
 
-            setBrandingFieldErrors((prev) => ({ ...prev, [kind]: undefined }));
             const nextPreviewUrl = URL.createObjectURL(file);
 
             if (kind === 'logo') {
                 revokeLogoPreviewUrl();
                 logoObjectUrlRef.current = nextPreviewUrl;
-                setPendingLogoFile(file);
-                setPendingLogoPreviewUrl(nextPreviewUrl);
-                setRemoveLogoRequested(false);
+                setBrandingState((prev) => {
+                    if (prev.ownerKey !== capturedOwner) return prev;
+                    return {
+                        ...prev,
+                        saveNotice: null,
+                        saveError: null,
+                        brandingFieldErrors: { ...prev.brandingFieldErrors, logo: undefined },
+                        pendingLogoFile: file,
+                        pendingLogoPreviewUrl: nextPreviewUrl,
+                        removeLogoRequested: false,
+                    };
+                });
             } else {
                 revokeFaviconPreviewUrl();
                 faviconObjectUrlRef.current = nextPreviewUrl;
-                setPendingFaviconFile(file);
-                setPendingFaviconPreviewUrl(nextPreviewUrl);
-                setRemoveFaviconRequested(false);
+                setBrandingState((prev) => {
+                    if (prev.ownerKey !== capturedOwner) return prev;
+                    return {
+                        ...prev,
+                        saveNotice: null,
+                        saveError: null,
+                        brandingFieldErrors: { ...prev.brandingFieldErrors, favicon: undefined },
+                        pendingFaviconFile: file,
+                        pendingFaviconPreviewUrl: nextPreviewUrl,
+                        removeFaviconRequested: false,
+                    };
+                });
             }
         },
-        [canUpdateBranding, revokeLogoPreviewUrl, revokeFaviconPreviewUrl]
+        [
+            brandingReadOwnerKey,
+            brandingUpdateOwnerKey,
+            revokeFaviconPreviewUrl,
+            revokeLogoPreviewUrl,
+        ]
     );
 
     const clearPendingBrandAsset = useCallback(
         (kind: 'logo' | 'favicon') => {
-            if (!canUpdateBranding) return;
-            setBrandingFieldErrors((prev) => ({ ...prev, [kind]: undefined }));
+            if (!brandingReadOwnerKey || !brandingUpdateOwnerKey) return;
+            const capturedOwner = brandingReadOwnerKey;
             if (kind === 'logo') {
                 revokeLogoPreviewUrl();
-                setPendingLogoFile(null);
-                setPendingLogoPreviewUrl(null);
+                setBrandingState((prev) =>
+                    prev.ownerKey === capturedOwner
+                        ? {
+                              ...prev,
+                              brandingFieldErrors: { ...prev.brandingFieldErrors, logo: undefined },
+                              pendingLogoFile: null,
+                              pendingLogoPreviewUrl: null,
+                          }
+                        : prev
+                );
             } else {
                 revokeFaviconPreviewUrl();
-                setPendingFaviconFile(null);
-                setPendingFaviconPreviewUrl(null);
+                setBrandingState((prev) =>
+                    prev.ownerKey === capturedOwner
+                        ? {
+                              ...prev,
+                              brandingFieldErrors: {
+                                  ...prev.brandingFieldErrors,
+                                  favicon: undefined,
+                              },
+                              pendingFaviconFile: null,
+                              pendingFaviconPreviewUrl: null,
+                          }
+                        : prev
+                );
             }
         },
-        [canUpdateBranding, revokeLogoPreviewUrl, revokeFaviconPreviewUrl]
+        [
+            brandingReadOwnerKey,
+            brandingUpdateOwnerKey,
+            revokeFaviconPreviewUrl,
+            revokeLogoPreviewUrl,
+        ]
     );
 
     const requestRemoveSavedBrandAsset = useCallback(
         (kind: 'logo' | 'favicon', shouldRemove: boolean) => {
-            if (!canUpdateBranding) return;
-            setBrandingSaveNotice(null);
-            setBrandingSaveError(null);
+            if (!brandingReadOwnerKey || !brandingUpdateOwnerKey) return;
+            const capturedOwner = brandingReadOwnerKey;
             if (kind === 'logo') {
                 if (shouldRemove) {
                     revokeLogoPreviewUrl();
-                    setPendingLogoFile(null);
-                    setPendingLogoPreviewUrl(null);
                 }
-                setRemoveLogoRequested(shouldRemove);
+                setBrandingState((prev) =>
+                    prev.ownerKey === capturedOwner
+                        ? {
+                              ...prev,
+                              saveNotice: null,
+                              saveError: null,
+                              ...(shouldRemove
+                                  ? { pendingLogoFile: null, pendingLogoPreviewUrl: null }
+                                  : {}),
+                              removeLogoRequested: shouldRemove,
+                          }
+                        : prev
+                );
             } else {
                 if (shouldRemove) {
                     revokeFaviconPreviewUrl();
-                    setPendingFaviconFile(null);
-                    setPendingFaviconPreviewUrl(null);
                 }
-                setRemoveFaviconRequested(shouldRemove);
+                setBrandingState((prev) =>
+                    prev.ownerKey === capturedOwner
+                        ? {
+                              ...prev,
+                              saveNotice: null,
+                              saveError: null,
+                              ...(shouldRemove
+                                  ? { pendingFaviconFile: null, pendingFaviconPreviewUrl: null }
+                                  : {}),
+                              removeFaviconRequested: shouldRemove,
+                          }
+                        : prev
+                );
             }
         },
-        [canUpdateBranding, revokeLogoPreviewUrl, revokeFaviconPreviewUrl]
+        [
+            brandingReadOwnerKey,
+            brandingUpdateOwnerKey,
+            revokeFaviconPreviewUrl,
+            revokeLogoPreviewUrl,
+        ]
     );
 
     const cancelBrandingChanges = useCallback(() => {
-        if (!savedBranding) return;
+        if (!brandingReadOwnerKey) return;
+        const capturedOwner = brandingReadOwnerKey;
         revokeLogoPreviewUrl();
         revokeFaviconPreviewUrl();
-        setPendingLogoFile(null);
-        setPendingLogoPreviewUrl(null);
-        setRemoveLogoRequested(false);
-        setPendingFaviconFile(null);
-        setPendingFaviconPreviewUrl(null);
-        setRemoveFaviconRequested(false);
-        setBrandingForm(toSchoolBrandingFormValues(savedBranding));
-        setBrandingFieldErrors({});
-        setBrandingSaveError(null);
-        setBrandingSaveNotice(null);
-    }, [savedBranding, revokeLogoPreviewUrl, revokeFaviconPreviewUrl]);
+        setBrandingState((prev) => {
+            if (prev.ownerKey !== capturedOwner || !prev.savedBranding) return prev;
+            return {
+                ...prev,
+                pendingLogoFile: null,
+                pendingLogoPreviewUrl: null,
+                removeLogoRequested: false,
+                pendingFaviconFile: null,
+                pendingFaviconPreviewUrl: null,
+                removeFaviconRequested: false,
+                brandingForm: toSchoolBrandingFormValues(prev.savedBranding),
+                brandingFieldErrors: EMPTY_BRANDING_FIELD_ERRORS,
+                saveError: null,
+                saveNotice: null,
+            };
+        });
+    }, [brandingReadOwnerKey, revokeLogoPreviewUrl, revokeFaviconPreviewUrl]);
 
     const saveBranding = useCallback(async () => {
         if (
-            !enabled ||
-            !tenantId ||
-            !canUpdateBranding ||
+            !brandingReadOwnerKey ||
+            !brandingUpdateOwnerKey ||
+            !verifiedTenantId ||
             !brandingForm ||
             !savedBranding ||
-            isSavingBrandingRef.current ||
+            inFlightSaveBrandingOwnerRef.current === brandingReadOwnerKey ||
             isSavingBranding
         ) {
             return;
         }
 
-        setBrandingSaveError(null);
-        setBrandingSaveNotice(null);
+        const capturedReadOwner = brandingReadOwnerKey;
+        const capturedUpdateOwner = brandingUpdateOwnerKey;
+        const capturedTenantId = verifiedTenantId;
+        const capturedVersion = brandingVersionRef.current;
+
+        const isStillSameBrandingOwner = () =>
+            shouldCommitScopedOwnerResponse(
+                activeBrandingReadOwnerRef.current,
+                capturedReadOwner,
+                brandingVersionRef.current,
+                capturedVersion,
+                false
+            ) && activeBrandingUpdateOwnerRef.current === capturedUpdateOwner;
+
+        setBrandingState((prev) =>
+            prev.ownerKey === capturedReadOwner
+                ? { ...prev, saveError: null, saveNotice: null }
+                : prev
+        );
 
         const colorValidation = validateSchoolBrandingColors(brandingForm);
         if (!colorValidation.valid) {
-            setBrandingFieldErrors((prev) => ({ ...prev, ...colorValidation.fieldErrors }));
+            setBrandingState((prev) =>
+                prev.ownerKey === capturedReadOwner
+                    ? {
+                          ...prev,
+                          brandingFieldErrors: {
+                              ...prev.brandingFieldErrors,
+                              ...colorValidation.fieldErrors,
+                          },
+                      }
+                    : prev
+            );
             return;
         }
-        setBrandingFieldErrors({});
+        setBrandingState((prev) =>
+            prev.ownerKey === capturedReadOwner
+                ? { ...prev, brandingFieldErrors: EMPTY_BRANDING_FIELD_ERRORS }
+                : prev
+        );
 
-        isSavingBrandingRef.current = true;
-        setIsSavingBranding(true);
+        inFlightSaveBrandingOwnerRef.current = capturedReadOwner;
+        setBrandingState((prev) =>
+            prev.ownerKey === capturedReadOwner ? { ...prev, isSaving: true } : prev
+        );
 
         let nextLogoUrl: string | null = removeLogoRequested ? null : savedBranding.logoUrl;
         let nextFaviconUrl: string | null = removeFaviconRequested
@@ -436,22 +930,47 @@ export function useSchoolProfileAndBranding(
 
         try {
             if (pendingLogoFile) {
-                const uploadedLogo = await uploadSchoolLogo(pendingLogoFile, tenantId);
+                const uploadedLogo = await uploadSchoolLogo(pendingLogoFile, capturedTenantId);
+                if (!isStillSameBrandingOwner()) {
+                    return;
+                }
                 nextLogoUrl = uploadedLogo.url;
                 revokeLogoPreviewUrl();
-                setPendingLogoFile(null);
-                setPendingLogoPreviewUrl(null);
-                setSavedBranding((prev) => (prev ? { ...prev, logoUrl: uploadedLogo.url } : prev));
+                setBrandingState((prev) =>
+                    prev.ownerKey === capturedReadOwner
+                        ? {
+                              ...prev,
+                              pendingLogoFile: null,
+                              pendingLogoPreviewUrl: null,
+                              savedBranding: prev.savedBranding
+                                  ? { ...prev.savedBranding, logoUrl: uploadedLogo.url }
+                                  : prev.savedBranding,
+                          }
+                        : prev
+                );
             }
 
             if (pendingFaviconFile) {
-                const uploadedFavicon = await uploadSchoolFavicon(pendingFaviconFile, tenantId);
+                const uploadedFavicon = await uploadSchoolFavicon(
+                    pendingFaviconFile,
+                    capturedTenantId
+                );
+                if (!isStillSameBrandingOwner()) {
+                    return;
+                }
                 nextFaviconUrl = uploadedFavicon.url;
                 revokeFaviconPreviewUrl();
-                setPendingFaviconFile(null);
-                setPendingFaviconPreviewUrl(null);
-                setSavedBranding((prev) =>
-                    prev ? { ...prev, faviconUrl: uploadedFavicon.url } : prev
+                setBrandingState((prev) =>
+                    prev.ownerKey === capturedReadOwner
+                        ? {
+                              ...prev,
+                              pendingFaviconFile: null,
+                              pendingFaviconPreviewUrl: null,
+                              savedBranding: prev.savedBranding
+                                  ? { ...prev.savedBranding, faviconUrl: uploadedFavicon.url }
+                                  : prev.savedBranding,
+                          }
+                        : prev
                 );
             }
 
@@ -461,17 +980,29 @@ export function useSchoolProfileAndBranding(
                     faviconUrl: nextFaviconUrl,
                     branding: colorValidation.colors,
                 },
-                tenantId
+                capturedTenantId
             );
 
-            setSavedBranding(response.branding);
-            setBrandingForm(toSchoolBrandingFormValues(response.branding));
-            setRemoveLogoRequested(false);
-            setRemoveFaviconRequested(false);
-            setBrandingSaveNotice(
-                response.message || 'School visual branding updated and applied cleanly.'
+            if (!isStillSameBrandingOwner()) {
+                return;
+            }
+
+            setBrandingState((prev) =>
+                prev.ownerKey === capturedReadOwner
+                    ? {
+                          ...prev,
+                          savedBranding: response.branding,
+                          brandingForm: toSchoolBrandingFormValues(response.branding),
+                          removeLogoRequested: false,
+                          removeFaviconRequested: false,
+                          saveNotice:
+                              response.message ||
+                              'School visual branding updated and applied cleanly.',
+                          saveError: null,
+                      }
+                    : prev
             );
-            applyVerifiedSchoolTheme(tenantId, {
+            applyVerifiedSchoolTheme(capturedTenantId, {
                 identity: {
                     logoUrl: response.branding.logoUrl ?? undefined,
                     faviconUrl: response.branding.faviconUrl ?? undefined,
@@ -479,38 +1010,63 @@ export function useSchoolProfileAndBranding(
                 branding: response.branding.branding,
             });
         } catch (error: unknown) {
+            if (!isStillSameBrandingOwner()) {
+                return;
+            }
             const unavailable = isSchoolProfileBackendUnavailableError(error);
-            setBrandingSaveError({
-                isBackendUnavailable: unavailable,
-                message: unavailable
-                    ? 'Branding upload or save endpoints (/api/school/branding*) are pending backend implementation. Selected assets were not saved.'
-                    : error instanceof Error && error.message
-                      ? error.message
-                      : 'Unable to save school visual branding.',
-            });
+            setBrandingState((prev) =>
+                prev.ownerKey === capturedReadOwner
+                    ? {
+                          ...prev,
+                          saveError: {
+                              isBackendUnavailable: unavailable,
+                              message: unavailable
+                                  ? 'Branding upload or save endpoints (/api/school/branding*) are pending backend implementation. Selected assets were not saved.'
+                                  : error instanceof Error && error.message
+                                    ? error.message
+                                    : 'Unable to save school visual branding.',
+                          },
+                      }
+                    : prev
+            );
         } finally {
-            isSavingBrandingRef.current = false;
-            setIsSavingBranding(false);
+            if (inFlightSaveBrandingOwnerRef.current === capturedReadOwner) {
+                inFlightSaveBrandingOwnerRef.current = null;
+            }
+            setBrandingState((prev) =>
+                prev.ownerKey === capturedReadOwner ? { ...prev, isSaving: false } : prev
+            );
         }
     }, [
-        enabled,
-        tenantId,
-        canUpdateBranding,
-        brandingForm,
-        savedBranding,
-        isSavingBranding,
-        removeLogoRequested,
-        removeFaviconRequested,
-        pendingLogoFile,
-        pendingFaviconFile,
-        revokeLogoPreviewUrl,
-        revokeFaviconPreviewUrl,
         applyVerifiedSchoolTheme,
+        brandingForm,
+        brandingReadOwnerKey,
+        brandingUpdateOwnerKey,
+        isSavingBranding,
+        pendingFaviconFile,
+        pendingLogoFile,
+        removeFaviconRequested,
+        removeLogoRequested,
+        revokeFaviconPreviewUrl,
+        revokeLogoPreviewUrl,
+        savedBranding,
+        verifiedTenantId,
     ]);
 
     const reloadAll = useCallback(() => {
-        setProfileSaveNotice(null);
-        setBrandingSaveNotice(null);
+        const activeProfileOwner = activeProfileReadOwnerRef.current;
+        const activeBrandingOwner = activeBrandingReadOwnerRef.current;
+        if (!activeProfileOwner && !activeBrandingOwner) return;
+        if (activeProfileOwner) {
+            setProfileState((prev) =>
+                prev.ownerKey === activeProfileOwner ? { ...prev, saveNotice: null } : prev
+            );
+        }
+        if (activeBrandingOwner) {
+            setBrandingState((prev) =>
+                prev.ownerKey === activeBrandingOwner ? { ...prev, saveNotice: null } : prev
+            );
+        }
         setReloadCounter((count) => count + 1);
     }, []);
 

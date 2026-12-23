@@ -260,7 +260,7 @@ function rethrowNormalizedApiError(error: unknown): never {
 }
 
 export function isDomainBackendUnavailableError(error: unknown): boolean {
-    if (!(error instanceof ApiError)) {
+    if (!(error instanceof ApiError) || error.isCancellation) {
         return false;
     }
 
@@ -277,7 +277,10 @@ export function isDomainBackendUnavailableError(error: unknown): boolean {
  * Lists managed school domains with optional search, verification filter, and pagination.
  * Fails closed if the backend endpoint is unavailable or returns malformed payloads.
  */
-export async function listDomains(query: ListDomainsQuery = {}): Promise<DomainListResponse> {
+export async function listDomains(
+    query: ListDomainsQuery = {},
+    signal?: AbortSignal
+): Promise<DomainListResponse> {
     const params: Record<string, string | number> = {};
 
     if (query.page !== undefined) {
@@ -313,7 +316,10 @@ export async function listDomains(query: ListDomainsQuery = {}): Promise<DomainL
     }
 
     try {
-        const response = await apiClient.get<unknown>(API_ENDPOINTS.DOMAINS.BASE, { params });
+        const response = await apiClient.get<unknown>(API_ENDPOINTS.DOMAINS.BASE, {
+            params,
+            ...(signal ? { signal } : {}),
+        });
         return parseDomainListResponse(response.data);
     } catch (error: unknown) {
         rethrowNormalizedApiError(error);
@@ -323,11 +329,17 @@ export async function listDomains(query: ListDomainsQuery = {}): Promise<DomainL
 /**
  * Fetches full details for a managed domain record by ID.
  */
-export async function getDomainById(domainId: string): Promise<DomainDetailResponse> {
+export async function getDomainById(
+    domainId: string,
+    signal?: AbortSignal
+): Promise<DomainDetailResponse> {
     const normalizedId = assertNonEmptyTrimmed(domainId, 'Domain ID');
 
     try {
-        const response = await apiClient.get<unknown>(API_ENDPOINTS.DOMAINS.BY_ID(normalizedId));
+        const response = await apiClient.get<unknown>(
+            API_ENDPOINTS.DOMAINS.BY_ID(normalizedId),
+            signal ? { signal } : undefined
+        );
         return parseDomainDetailResponse(response.data);
     } catch (error: unknown) {
         rethrowNormalizedApiError(error);

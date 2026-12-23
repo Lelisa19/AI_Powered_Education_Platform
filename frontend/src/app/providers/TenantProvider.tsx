@@ -48,6 +48,7 @@ export const TenantProvider: React.FC<{ children: ReactNode }> = ({ children }) 
             schoolBranding: null,
             isResolving,
             allowsPublicRegistration: false, // Default to fail-closed
+            allowPendingStudentPortalAccess: false, // Default to fail-closed
         };
     });
 
@@ -69,7 +70,9 @@ export const TenantProvider: React.FC<{ children: ReactNode }> = ({ children }) 
                             schoolLogoUrl: sanitizeSchoolAssetUrl(response.schoolLogoUrl),
                             schoolFaviconUrl: sanitizeSchoolAssetUrl(response.schoolFaviconUrl),
                             schoolBranding: sanitizeOptionalBranding(response.branding),
-                            allowsPublicRegistration: response.allowsPublicRegistration ?? false,
+                            allowsPublicRegistration: response.allowsPublicRegistration === true,
+                            allowPendingStudentPortalAccess:
+                                response.allowPendingStudentPortalAccess === true,
                             isResolving: false
                         }));
                     } else {

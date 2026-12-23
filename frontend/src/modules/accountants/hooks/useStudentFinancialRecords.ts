@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTenantContext } from '../../../app/providers/TenantProvider';
-import { PERMISSIONS } from '../../../constants/permissions';
+import { PERMISSIONS, SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS } from '../../../constants/permissions';
 import { useAuth } from '../../../hooks/useAuth';
 import { usePermissions } from '../../../hooks/usePermissions';
 import { ApiError } from '../../../services/api/api-error';
@@ -11,6 +11,11 @@ import {
     listStudentBalances,
 } from '../services/accountant-service';
 import type { StudentBalanceSummary } from '../types/accountant.types';
+import {
+    deriveFinanceOwnerKey,
+    deriveSchoolFinanceIdentity,
+    shouldCommitScopedFinanceResponse,
+} from '../utils/finance-owner-scope';
 
 export interface StudentFinancialFilterState {
     page: number;
@@ -40,6 +45,7 @@ export interface UseStudentFinancialRecordsResult {
     // Permission Flags
     canReadPayments: boolean;
     canReadStudents: boolean;
+    canCreatePayments: boolean;
     hasRequiredPermissions: boolean;
 }
 
@@ -50,81 +56,160 @@ export const DEFAULT_STUDENT_FINANCIAL_FILTERS: StudentFinancialFilterState = {
     overdueOnly: false,
 };
 
+interface StudentFinancialRecordsState {
+    ownerKey: string | null;
+    requestKey: string | null;
+    records: StudentBalanceSummary[];
+    pagination: PaginationMeta | null;
+    error: string | null;
+    isBackendUnavailable: boolean;
+}
+
+interface ScopedStudentFinancialFilterState {
+    ownerKey: string | null;
+    filters: StudentFinancialFilterState;
+}
+
 export function useStudentFinancialRecords(): UseStudentFinancialRecordsResult {
     const { user } = useAuth();
     const { tenantId, classification } = useTenantContext();
-    const { hasPermission } = usePermissions();
+    const { hasPermission, hasAllPermissions } = usePermissions();
 
     const canReadPayments = hasPermission(PERMISSIONS.PAYMENTS.READ);
     const canReadStudents = hasPermission(PERMISSIONS.STUDENTS.READ);
-    const hasRequiredPermissions = canReadPayments && canReadStudents;
+    const canCreatePayments = hasPermission(PERMISSIONS.PAYMENTS.CREATE);
+    const hasRequiredPermissions = hasAllPermissions([
+        ...SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS.STUDENTS,
+    ]);
 
-    const isSchoolSession =
-        user?.accountType === 'SCHOOL' &&
-        classification === 'SCHOOL' &&
-        Boolean(tenantId) &&
-        user.tenantId === tenantId;
-
-    const [filters, setFilters] = useState<StudentFinancialFilterState>(
-        DEFAULT_STUDENT_FINANCIAL_FILTERS
+    const identity = useMemo(
+        () => deriveSchoolFinanceIdentity(user, tenantId, classification),
+        [classification, tenantId, user]
+    );
+    const ownerKey = deriveFinanceOwnerKey(
+        identity,
+        hasRequiredPermissions,
+        SCHOOL_ACCOUNTANT_ROUTE_PERMISSIONS.STUDENTS.join('+')
     );
 
-    const [records, setRecords] = useState<StudentBalanceSummary[]>([]);
-    const [pagination, setPagination] = useState<PaginationMeta | null>(null);
-    const [error, setError] = useState<string | null>(null);
-    const [isBackendUnavailable, setIsBackendUnavailable] = useState(false);
-    const [settledKey, setSettledKey] = useState<string | null>(null);
+    const [filterState, setFilterState] = useState<ScopedStudentFinancialFilterState>({
+        ownerKey: null,
+        filters: DEFAULT_STUDENT_FINANCIAL_FILTERS,
+    });
+    const [recordsState, setRecordsState] = useState<StudentFinancialRecordsState>({
+        ownerKey: null,
+        requestKey: null,
+        records: [],
+        pagination: null,
+        error: null,
+        isBackendUnavailable: false,
+    });
 
     const [reloadCounter, setReloadCounter] = useState(0);
+    const activeOwnerRef = useRef<string | null>(ownerKey);
     const requestVersionRef = useRef(0);
 
-    const currentKey =
-        isSchoolSession && hasRequiredPermissions
-            ? `students:${reloadCounter}:${filters.page}:${filters.limit}:${filters.search}:${filters.overdueOnly}`
-            : 'students:disabled';
+    const filters =
+        ownerKey && filterState.ownerKey === ownerKey
+            ? filterState.filters
+            : DEFAULT_STUDENT_FINANCIAL_FILTERS;
 
-    const isLoading = isSchoolSession && hasRequiredPermissions && settledKey !== currentKey;
+    const requestKey = ownerKey
+        ? `${ownerKey}|${reloadCounter}|${filters.page}|${filters.limit}|${filters.search}|${filters.overdueOnly}`
+        : null;
+
+    const isLoading = Boolean(requestKey && recordsState.requestKey !== requestKey);
 
     const reload = useCallback(() => {
         setReloadCounter((prev) => prev + 1);
     }, []);
 
-    const setPage = useCallback((page: number) => {
-        setFilters((prev) => ({
-            ...prev,
-            page: Math.max(1, page),
-        }));
-    }, []);
+    const setPage = useCallback(
+        (page: number) => {
+            if (!ownerKey) return;
+            setFilterState((prev) => {
+                const base =
+                    prev.ownerKey === ownerKey
+                        ? prev.filters
+                        : DEFAULT_STUDENT_FINANCIAL_FILTERS;
+                return {
+                    ownerKey,
+                    filters: {
+                        ...base,
+                        page: Math.max(1, page),
+                    },
+                };
+            });
+        },
+        [ownerKey]
+    );
 
-    const setSearch = useCallback((search: string) => {
-        setFilters((prev) => ({
-            ...prev,
-            search,
-            page: 1,
-        }));
-    }, []);
+    const setSearch = useCallback(
+        (search: string) => {
+            if (!ownerKey) return;
+            setFilterState((prev) => {
+                const base =
+                    prev.ownerKey === ownerKey
+                        ? prev.filters
+                        : DEFAULT_STUDENT_FINANCIAL_FILTERS;
+                return {
+                    ownerKey,
+                    filters: {
+                        ...base,
+                        search,
+                        page: 1,
+                    },
+                };
+            });
+        },
+        [ownerKey]
+    );
 
-    const setOverdueOnly = useCallback((overdueOnly: boolean) => {
-        setFilters((prev) => ({
-            ...prev,
-            overdueOnly,
-            page: 1,
-        }));
-    }, []);
+    const setOverdueOnly = useCallback(
+        (overdueOnly: boolean) => {
+            if (!ownerKey) return;
+            setFilterState((prev) => {
+                const base =
+                    prev.ownerKey === ownerKey
+                        ? prev.filters
+                        : DEFAULT_STUDENT_FINANCIAL_FILTERS;
+                return {
+                    ownerKey,
+                    filters: {
+                        ...base,
+                        overdueOnly,
+                        page: 1,
+                    },
+                };
+            });
+        },
+        [ownerKey]
+    );
 
     const resetFilters = useCallback(() => {
-        setFilters(DEFAULT_STUDENT_FINANCIAL_FILTERS);
-    }, []);
+        if (!ownerKey) return;
+        setFilterState({
+            ownerKey,
+            filters: DEFAULT_STUDENT_FINANCIAL_FILTERS,
+        });
+    }, [ownerKey]);
+
+    useEffect(() => {
+        activeOwnerRef.current = ownerKey;
+        return () => {
+            requestVersionRef.current += 1;
+        };
+    }, [ownerKey]);
 
     // Fetch records
     useEffect(() => {
-        if (!isSchoolSession || !hasRequiredPermissions) {
+        const currentVersion = ++requestVersionRef.current;
+        if (!identity || !user || !ownerKey || !requestKey) {
             return;
         }
 
-        const currentVersion = ++requestVersionRef.current;
+        const capturedOwner = ownerKey;
         const abortController = new AbortController();
-        const cycleKey = `students:${reloadCounter}:${filters.page}:${filters.limit}:${filters.search}:${filters.overdueOnly}`;
 
         const query = {
             page: filters.page,
@@ -133,58 +218,71 @@ export function useStudentFinancialRecords(): UseStudentFinancialRecordsResult {
             isOverdue: filters.overdueOnly ? true : undefined,
         };
 
-        listStudentBalances(query, tenantId, user, abortController.signal)
+        listStudentBalances(query, identity.tenantId, user, abortController.signal)
             .then((data) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setRecords(data.items);
-                setPagination(data.pagination ?? null);
-                setError(null);
-                setIsBackendUnavailable(false);
-                setSettledKey(cycleKey);
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeOwnerRef.current,
+                        capturedOwner,
+                        requestVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
+                }
+                setRecordsState({
+                    ownerKey: capturedOwner,
+                    requestKey,
+                    records: data.items,
+                    pagination: data.pagination ?? null,
+                    error: null,
+                    isBackendUnavailable: false,
+                });
             })
             .catch((err: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
                 if (err instanceof ApiError && err.isCancellation) return;
-
-                setRecords([]);
-                setPagination(null);
-
-                if (isFinanceBackendUnavailableError(err)) {
-                    setIsBackendUnavailable(true);
-                    setError(null);
-                } else {
-                    setIsBackendUnavailable(false);
-                    setError(
-                        formatFinanceOperationError(
-                            err,
-                            'Failed to load student financial records.'
-                        )
-                    );
+                if (
+                    !shouldCommitScopedFinanceResponse(
+                        activeOwnerRef.current,
+                        capturedOwner,
+                        requestVersionRef.current,
+                        currentVersion,
+                        abortController.signal.aborted
+                    )
+                ) {
+                    return;
                 }
-                setSettledKey(cycleKey);
+
+                const backendUnavailable = isFinanceBackendUnavailableError(err);
+                setRecordsState({
+                    ownerKey: capturedOwner,
+                    requestKey,
+                    records: [],
+                    pagination: null,
+                    isBackendUnavailable: backendUnavailable,
+                    error: backendUnavailable
+                        ? null
+                        : formatFinanceOperationError(
+                              err,
+                              'Failed to load student financial records.'
+                          ),
+                });
             });
 
         return () => {
             abortController.abort();
         };
-    }, [
-        isSchoolSession,
-        hasRequiredPermissions,
-        tenantId,
-        user,
-        filters.page,
-        filters.limit,
-        filters.search,
-        filters.overdueOnly,
-        reloadCounter,
-    ]);
+    }, [identity, user, ownerKey, requestKey, filters.page, filters.limit, filters.search, filters.overdueOnly]);
+
+    const isOwned = Boolean(ownerKey) && recordsState.ownerKey === ownerKey;
 
     return {
-        records,
-        pagination,
+        records: isOwned ? recordsState.records : [],
+        pagination: isOwned ? recordsState.pagination : null,
         isLoading,
-        error,
-        isBackendUnavailable,
+        error: isOwned ? recordsState.error : null,
+        isBackendUnavailable: isOwned ? recordsState.isBackendUnavailable : false,
         filters,
         setPage,
         setSearch,
@@ -193,6 +291,7 @@ export function useStudentFinancialRecords(): UseStudentFinancialRecordsResult {
         reload,
         canReadPayments,
         canReadStudents,
+        canCreatePayments,
         hasRequiredPermissions,
     };
 }

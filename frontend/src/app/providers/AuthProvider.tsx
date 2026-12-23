@@ -8,9 +8,13 @@ import {
     getCurrentUser,
 } from '../../services/auth-service';
 import type { LoginRequest, RegisterRequest } from '../../services/auth-service';
+import { ApiError } from '../../services/api/api-error';
 import type { AuthenticatedUser } from '../../types/auth';
+import type { DomainClassification } from '../../types/tenant.types';
 import { env } from '../../config/env';
+import { isSchoolDevAuthEligible } from '../../config/app-config';
 import { isPlatformAdmin } from '../../utils/authorization';
+import { areTenantIdentitiesEqual, normalizeTenantId } from '../../utils/tenant-identity';
 import { useTenantContext } from './TenantProvider';
 
 export interface AuthContextType {
@@ -41,15 +45,18 @@ async function loadDevPlatformAdminAuth() {
     return import('../../modules/platform-admin/dev/platform-admin-dev-auth');
 }
 
-async function loadDevSchoolAdminAuth() {
-    if (!import.meta.env.DEV || !env.ENABLE_SCHOOL_DEV_AUTH) {
+async function loadDevSchoolAdminAuth(
+    classification: DomainClassification,
+    hostname: string
+) {
+    if (!import.meta.env.DEV || !isSchoolDevAuthEligible(classification, hostname)) {
         return null;
     }
     return import('../../modules/school-admin/dev/school-admin-dev-auth');
 }
 
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-    const { classification, tenantId, isResolving } = useTenantContext();
+    const { classification, tenantId, hostname, isResolving } = useTenantContext();
     const [sessionState, setSessionState] = useState<AuthSessionState>({
         contextKey: null,
         user: null,
@@ -68,19 +75,26 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         classification === 'PLATFORM_ADMIN';
     const isDevSchoolAuthActive =
         import.meta.env.DEV &&
-        env.ENABLE_SCHOOL_DEV_AUTH &&
-        classification === 'SCHOOL';
+        isSchoolDevAuthEligible(classification, hostname);
+
+    // Normalize the active tenant identity once so every comparison and context
+    // key derivation below uses a consistent, trimmed value.
+    const normalizedTenantId = normalizeTenantId(tenantId);
 
     const targetContextKey = isPendingResolution
         ? null
         : classification === 'PLATFORM_ADMIN'
           ? classification
-          : classification === 'SCHOOL' && tenantId
-            ? `SCHOOL:${tenantId}`
+          : classification === 'SCHOOL' && normalizedTenantId
+            ? `SCHOOL:${normalizedTenantId}`
             : null;
 
     // Cross-check user profile against the current domain context
     const validateUserContext = useCallback((userData: AuthenticatedUser) => {
+        if (typeof userData.id !== 'string' || userData.id.trim() === '') {
+            throw new Error('Access Denied: Authenticated account identity is missing or blank.');
+        }
+
         if (classification === 'PLATFORM_ADMIN') {
             if (userData.accountType !== 'PLATFORM') {
                 throw new Error("Access Denied: This account is not a platform administration account.");
@@ -91,17 +105,19 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             if (!isPlatformAdmin(userData)) {
                 throw new Error("Access Denied: Invalid platform administrator profile or permission configuration.");
             }
-        } else if (classification === 'SCHOOL' && tenantId) {
+        } else if (classification === 'SCHOOL' && normalizedTenantId !== '') {
             if (userData.accountType !== 'SCHOOL') {
                 throw new Error("Access Denied: Platform accounts cannot access school environments.");
             }
-            if (userData.tenantId !== tenantId) {
+            // Compare normalized tenant identities so whitespace variants of the same
+            // tenant validate consistently and blank/mismatched tenants fail closed.
+            if (!areTenantIdentitiesEqual(userData.tenantId, normalizedTenantId)) {
                 throw new Error("Access Denied: This account does not belong to this school's domain.");
             }
         } else {
             throw new Error("Access Denied: Domain context is not verified for authentication.");
         }
-    }, [classification, tenantId]);
+    }, [classification, normalizedTenantId]);
 
     useEffect(() => {
         isMounted.current = true;
@@ -115,6 +131,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             };
         }
 
+        const controller = new AbortController();
+
         const initAuth = async () => {
             try {
                 let userData: AuthenticatedUser | null;
@@ -123,13 +141,15 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                     const devAuth = await loadDevPlatformAdminAuth();
                     userData = devAuth ? devAuth.getStoredDevPlatformAdminSession() : null;
                 } else if (import.meta.env.DEV && isDevSchoolAuthActive) {
-                    const devAuth = await loadDevSchoolAdminAuth();
-                    userData = devAuth ? devAuth.getStoredDevSchoolAdminSession(tenantId) : null;
+                    const devAuth = await loadDevSchoolAdminAuth(classification, hostname);
+                    userData = devAuth
+                        ? devAuth.getStoredDevSchoolAdminSession(normalizedTenantId)
+                        : null;
                 } else {
-                    userData = await getCurrentUser();
+                    userData = await getCurrentUser(controller.signal);
                 }
 
-                if (isActive && currentVersion === opVersion.current) {
+                if (isActive && !controller.signal.aborted && currentVersion === opVersion.current) {
                     if (userData) {
                         validateUserContext(userData);
                     }
@@ -141,6 +161,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                     });
                 }
             } catch (error: unknown) {
+                if (
+                    (error instanceof ApiError && error.isCancellation) ||
+                    controller.signal.aborted
+                ) {
+                    return;
+                }
                 if (isActive && currentVersion === opVersion.current) {
                     setSessionState({
                         contextKey: targetContextKey,
@@ -157,8 +183,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return () => {
             isActive = false;
             isMounted.current = false;
+            controller.abort();
         };
-    }, [targetContextKey, isDevPlatformAuthActive, isDevSchoolAuthActive, tenantId, validateUserContext]);
+    }, [targetContextKey, isDevPlatformAuthActive, isDevSchoolAuthActive, classification, hostname, normalizedTenantId, validateUserContext]);
 
     const login = useCallback(async (credentials: LoginRequest) => {
         if (isOperating.current) throw new Error('An authentication operation is already in progress.');
@@ -185,11 +212,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                 }
                 userData = devAuth.authenticateDevPlatformAdmin(credentials);
             } else if (import.meta.env.DEV && isDevSchoolAuthActive) {
-                const devAuth = await loadDevSchoolAdminAuth();
+                const devAuth = await loadDevSchoolAdminAuth(classification, hostname);
                 if (!devAuth) {
                     throw new Error('Development authentication module is unavailable.');
                 }
-                userData = devAuth.authenticateDevSchoolAdmin(credentials, tenantId);
+                userData = devAuth.authenticateDevSchoolAdmin(credentials, normalizedTenantId);
             } else {
                 await apiLogin(credentials);
                 userData = await getCurrentUser();
@@ -228,7 +255,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         } finally {
             isOperating.current = false;
         }
-    }, [targetContextKey, isDevPlatformAuthActive, isDevSchoolAuthActive, tenantId, validateUserContext]);
+    }, [targetContextKey, isDevPlatformAuthActive, isDevSchoolAuthActive, classification, hostname, normalizedTenantId, validateUserContext]);
 
     // Register and logout remain largely unchanged, just relying on apiRegister/apiLogout
     const register = useCallback(async (data: RegisterRequest) => {
@@ -245,28 +272,32 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         if (isOperating.current) throw new Error('An authentication operation is already in progress.');
         isOperating.current = true;
         const currentVersion = ++opVersion.current;
+        let remoteLogoutError: unknown = null;
         try {
             if (import.meta.env.DEV && isDevPlatformAuthActive) {
                 const devAuth = await loadDevPlatformAdminAuth();
                 devAuth?.clearDevPlatformAdminSession();
             } else if (import.meta.env.DEV && isDevSchoolAuthActive) {
-                const devAuth = await loadDevSchoolAdminAuth();
+                const devAuth = await loadDevSchoolAdminAuth(classification, hostname);
                 devAuth?.clearDevSchoolAdminSession();
             } else {
                 await apiLogout();
             }
+        } catch (error: unknown) {
+            remoteLogoutError = error;
+            throw error;
+        } finally {
             if (isMounted.current && currentVersion === opVersion.current) {
                 setSessionState({
                     contextKey: targetContextKey,
                     user: null,
-                    authError: null,
+                    authError: remoteLogoutError,
                     suppressReturnRedirect: true,
                 });
             }
-        } finally {
             isOperating.current = false;
         }
-    }, [targetContextKey, isDevPlatformAuthActive, isDevSchoolAuthActive]);
+    }, [targetContextKey, isDevPlatformAuthActive, isDevSchoolAuthActive, classification, hostname]);
 
     const user =
         targetContextKey !== null && sessionState.contextKey === targetContextKey

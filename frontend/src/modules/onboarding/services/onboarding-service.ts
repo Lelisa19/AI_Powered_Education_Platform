@@ -425,7 +425,7 @@ function rethrowNormalizedApiError(error: unknown): never {
 }
 
 export function isOnboardingBackendUnavailableError(error: unknown): boolean {
-    if (!(error instanceof ApiError)) {
+    if (!(error instanceof ApiError) || error.isCancellation) {
         return false;
     }
 
@@ -439,7 +439,8 @@ export function isOnboardingBackendUnavailableError(error: unknown): boolean {
 }
 
 export async function listOnboardingRecords(
-    query: ListOnboardingRecordsQuery = {}
+    query: ListOnboardingRecordsQuery = {},
+    signal?: AbortSignal
 ): Promise<OnboardingListResponse> {
     const params: Record<string, string | number> = {};
 
@@ -482,19 +483,26 @@ export async function listOnboardingRecords(
     }
 
     try {
-        const response = await apiClient.get<unknown>(API_ENDPOINTS.ONBOARDING.BASE, { params });
+        const response = await apiClient.get<unknown>(API_ENDPOINTS.ONBOARDING.BASE, {
+            params,
+            ...(signal ? { signal } : {}),
+        });
         return parseOnboardingListResponse(response.data);
     } catch (error: unknown) {
         rethrowNormalizedApiError(error);
     }
 }
 
-export async function getOnboardingByTenantId(tenantId: string): Promise<OnboardingDetailResponse> {
+export async function getOnboardingByTenantId(
+    tenantId: string,
+    signal?: AbortSignal
+): Promise<OnboardingDetailResponse> {
     const normalizedId = assertNonEmptyTrimmed(tenantId, 'Tenant ID');
 
     try {
         const response = await apiClient.get<unknown>(
-            API_ENDPOINTS.ONBOARDING.BY_TENANT_ID(normalizedId)
+            API_ENDPOINTS.ONBOARDING.BY_TENANT_ID(normalizedId),
+            signal ? { signal } : undefined
         );
         return parseOnboardingDetailResponse(response.data);
     } catch (error: unknown) {
@@ -523,13 +531,15 @@ export async function invitePrimarySchoolAdmin(
 }
 
 export async function getPrimaryAdminInvitationStatus(
-    tenantId: string
+    tenantId: string,
+    signal?: AbortSignal
 ): Promise<PrimaryAdminInvitationStatusResponse> {
     const normalizedId = assertNonEmptyTrimmed(tenantId, 'Tenant ID');
 
     try {
         const response = await apiClient.get<unknown>(
-            API_ENDPOINTS.ONBOARDING.INVITATIONS(normalizedId)
+            API_ENDPOINTS.ONBOARDING.INVITATIONS(normalizedId),
+            signal ? { signal } : undefined
         );
         return parseInvitationStatusResponse(response.data);
     } catch (error: unknown) {

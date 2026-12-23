@@ -1,5 +1,7 @@
 import type { FinancialReportSummary, PaymentMethod } from '../types/accountant.types';
-import { formatPaymentMethodLabel } from '../schemas/accountant-schema';
+import { formatPaymentMethodLabel, toMinorUnits } from '../schemas/accountant-schema';
+
+const FORMULA_INJECTION_PREFIX_REGEX = /^(?:[=+\-@\t\r]|\s+[=+\-@\t\r])/;
 
 export interface ExportFinancialReportOptions {
     summary: FinancialReportSummary;
@@ -11,16 +13,19 @@ export interface ExportFinancialReportOptions {
 }
 
 /**
- * Escapes a cell value for standard CSV format (RFC 4180).
- * Handles quotes, commas, newlines, null, and undefined.
+ * Escapes a cell value for standard CSV format (RFC 4180) and neutralizes
+ * spreadsheet formula injection payloads (`=`, `+`, `-`, `@`, `\t`, `\r`).
  */
 export function escapeCsvField(value: unknown): string {
     if (value === null || value === undefined) {
         return '""';
     }
     const stringValue = String(value);
+    const neutralized = FORMULA_INJECTION_PREFIX_REGEX.test(stringValue)
+        ? `'${stringValue}`
+        : stringValue;
     // Double any existing double-quotes
-    const escaped = stringValue.replace(/"/g, '""');
+    const escaped = neutralized.replace(/"/g, '""');
     return `"${escaped}"`;
 }
 
@@ -28,12 +33,15 @@ export function escapeCsvField(value: unknown): string {
  * Generates RFC 4180 compliant CSV string from authoritative FinancialReportSummary data.
  */
 export function generateFinancialReportCsv(options: ExportFinancialReportOptions): string {
-    const { summary, schoolName, periodLabel, startDate, endDate } = options;
+    const { summary, tenantId, schoolName, periodLabel, startDate, endDate } = options;
     const lines: string[] = [];
 
     // 1. Report Metadata Section
     lines.push([escapeCsvField('SCHOOL FINANCIAL REPORT SUMMARY')].join(','));
     lines.push([escapeCsvField('Institution'), escapeCsvField(schoolName || 'School Tenant')].join(','));
+    if (tenantId && tenantId.trim() !== '') {
+        lines.push([escapeCsvField('Tenant ID'), escapeCsvField(tenantId.trim())].join(','));
+    }
     lines.push([
         escapeCsvField('Reporting Period'),
         escapeCsvField(
@@ -129,11 +137,14 @@ export function generateFinancialReportCsv(options: ExportFinancialReportOptions
         'BANK_TRANSFER',
     ];
 
+    const totalVerifiedMinor = toMinorUnits(summary.totalCollectedVerified);
+
     for (const method of methods) {
         const amount = summary.collectionsByMethod[method] ?? 0;
+        const amountMinor = toMinorUnits(amount);
         const sharePercentage =
-            summary.totalCollectedVerified > 0
-                ? ((amount / summary.totalCollectedVerified) * 100).toFixed(2)
+            totalVerifiedMinor > 0
+                ? ((amountMinor / totalVerifiedMinor) * 100).toFixed(2)
                 : '0.00';
 
         lines.push([

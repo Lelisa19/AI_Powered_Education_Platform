@@ -1,71 +1,56 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError } from '../../../services/api/api-error';
+import { useCallback } from 'react';
+import { PLATFORM_PERMISSIONS } from '../../../constants/permissions';
 import {
     getPlatformMonitoringSummary,
     isPlatformMonitoringBackendUnavailableError,
 } from '../services/platform-monitoring-service';
 import type { PlatformMonitoringSummary } from '../types/platform-monitoring.types';
+import {
+    useScopedPlatformQuery,
+    type PlatformOwnerScopeOptions,
+} from '../utils/platform-owner-scope';
 
 export interface PlatformMonitoringFetchError {
     message: string;
     isBackendUnavailable: boolean;
 }
 
-export function usePlatformMonitoring(enabled: boolean) {
-    const [summary, setSummary] = useState<PlatformMonitoringSummary | null>(null);
-    const [error, setError] = useState<PlatformMonitoringFetchError | null>(null);
-    const [reloadCounter, setReloadCounter] = useState(0);
-    const [settledKey, setSettledKey] = useState<string | null>(null);
+const MONITORING_OWNER_SCOPE: PlatformOwnerScopeOptions = {
+    streamName: 'monitoring',
+    requiredPermissions: [PLATFORM_PERMISSIONS.MONITORING_ACCESS],
+};
 
-    const requestVersionRef = useRef(0);
-    const currentFetchKey = enabled ? `enabled:${reloadCounter}` : 'disabled';
-    const isLoading = enabled && settledKey !== currentFetchKey;
-
-    useEffect(() => {
-        if (!enabled) return;
-
-        const cycleKey = `enabled:${reloadCounter}`;
-        const currentVersion = ++requestVersionRef.current;
-        const controller = new AbortController();
-
-        getPlatformMonitoringSummary(controller.signal)
-            .then((response) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                setSummary(response.summary);
-                setError(null);
-                setSettledKey(cycleKey);
-            })
-            .catch((err: unknown) => {
-                if (currentVersion !== requestVersionRef.current) return;
-                if (err instanceof ApiError && err.isCancellation) return;
-
-                setSummary(null);
-                setError({
-                    isBackendUnavailable: isPlatformMonitoringBackendUnavailableError(err),
-                    message:
-                        err instanceof Error && err.message
-                            ? err.message
-                            : 'Unable to load system monitoring summary.',
-                });
-                setSettledKey(cycleKey);
-            });
-
-        return () => {
-            controller.abort();
-        };
-    }, [enabled, reloadCounter]);
-
-    const reloadMonitoring = useCallback(() => {
-        if (!enabled) return;
-        setError(null);
-        setReloadCounter((prev) => prev + 1);
-    }, [enabled]);
-
+function mapMonitoringError(err: unknown): PlatformMonitoringFetchError {
     return {
-        summary: enabled ? summary : null,
-        isLoading,
-        error: enabled ? error : null,
-        reloadMonitoring,
+        isBackendUnavailable: isPlatformMonitoringBackendUnavailableError(err),
+        message:
+            err instanceof Error && err.message
+                ? err.message
+                : 'Unable to load system monitoring summary.',
     };
 }
 
+export function usePlatformMonitoring(enabled: boolean) {
+    const fetcher = useCallback(
+        (signal: AbortSignal) => getPlatformMonitoringSummary(signal).then((r) => r.summary),
+        []
+    );
+
+    const { data, error, isLoading, reload } = useScopedPlatformQuery<
+        PlatformMonitoringSummary | null,
+        PlatformMonitoringFetchError
+    >({
+        scope: MONITORING_OWNER_SCOPE,
+        enabled,
+        initialData: null,
+        fetcher,
+        mapError: mapMonitoringError,
+    });
+
+    return {
+        summary: data,
+        isLoading,
+        error,
+        reloadMonitoring: reload,
+    };
+}
