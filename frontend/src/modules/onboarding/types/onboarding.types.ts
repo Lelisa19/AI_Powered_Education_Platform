@@ -32,7 +32,25 @@ export type ProposedOnboardingStageStatus =
     | 'BLOCKED';
 
 /**
- * Proposed overall school onboarding status values pending backend confirmation.
+ * Persisted database school onboarding status values (Step 8.6D C3).
+ */
+export type DatabaseOnboardingStatus =
+    | 'NOT_STARTED'
+    | 'INVITE_PENDING'
+    | 'IN_PROGRESS'
+    | 'READY'
+    | 'LAUNCHED';
+
+export const DATABASE_ONBOARDING_STATUSES: readonly DatabaseOnboardingStatus[] = [
+    'NOT_STARTED',
+    'INVITE_PENDING',
+    'IN_PROGRESS',
+    'READY',
+    'LAUNCHED',
+];
+
+/**
+ * Frontend presentation school onboarding status values explicitly mapped from DatabaseOnboardingStatus.
  */
 export type ProposedOnboardingStatus =
     | 'NOT_STARTED'
@@ -48,6 +66,26 @@ export const PROPOSED_ONBOARDING_STATUSES: readonly ProposedOnboardingStatus[] =
     'READY_FOR_LAUNCH',
     'LAUNCHED',
 ];
+
+export const DATABASE_TO_FRONTEND_ONBOARDING_STATUS: Readonly<
+    Record<DatabaseOnboardingStatus, ProposedOnboardingStatus>
+> = {
+    NOT_STARTED: 'NOT_STARTED',
+    INVITE_PENDING: 'AWAITING_ACTIVATION',
+    IN_PROGRESS: 'IN_PROGRESS',
+    READY: 'READY_FOR_LAUNCH',
+    LAUNCHED: 'LAUNCHED',
+};
+
+export const FRONTEND_TO_DATABASE_ONBOARDING_STATUS: Readonly<
+    Record<ProposedOnboardingStatus, DatabaseOnboardingStatus>
+> = {
+    NOT_STARTED: 'NOT_STARTED',
+    AWAITING_ACTIVATION: 'INVITE_PENDING',
+    IN_PROGRESS: 'IN_PROGRESS',
+    READY_FOR_LAUNCH: 'READY',
+    LAUNCHED: 'LAUNCHED',
+};
 
 /**
  * Proposed Primary School Admin invitation status values pending backend confirmation.

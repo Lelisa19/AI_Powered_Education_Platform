@@ -5,6 +5,7 @@ import {
     isValidIsoDate,
 } from '../../academic/schemas/academic-structure-schema';
 import type { FeeAssignmentStatus, FeeCategory } from '../../accountants/types/accountant.types';
+import { isStudentRegistrationSource } from '../../students/schemas/student-management-schema';
 import {
     FINANCE_LIMITS,
     formatPaymentMethodLabel,
@@ -27,7 +28,6 @@ import {
     formatStudentStatusLabel,
     isStudentAccountStatus,
 } from '../../students/schemas/student-management-schema';
-import type { StudentRegistrationSource } from '../../students/types/student-management.types';
 import {
     formatAssessmentKindLabel,
     formatAssessmentStatusLabel,
@@ -94,6 +94,7 @@ export {
     isPaymentMethod,
     isPaymentStatus,
     isStudentAccountStatus,
+    isStudentRegistrationSource,
     isTeacherAssessmentKind,
     isTeacherAssessmentStatus,
     isTeacherAssignmentScope,
@@ -124,12 +125,6 @@ export function isValidStudentIsoTimestamp(value: string): boolean {
     }
     const parsedMs = Date.parse(trimmed);
     return Number.isFinite(parsedMs);
-}
-
-export function isStudentRegistrationSource(
-    value: unknown
-): value is StudentRegistrationSource {
-    return value === 'SELF_REGISTRATION' || value === 'ADMIN_ACTIVATION';
 }
 
 export function isStudentAssignmentVisibleStatus(

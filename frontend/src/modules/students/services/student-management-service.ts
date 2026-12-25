@@ -6,7 +6,10 @@ import type { PaginationMeta } from '../../../types/api.types';
 import type { AuthenticatedUser, SchoolRole } from '../../../types/auth';
 import { hasAnyPermission, hasPermission } from '../../../utils/authorization';
 import { isAcademicBackendUnavailableError } from '../../academic/services/academic-structure-service';
-import { isStudentAccountStatus } from '../schemas/student-management-schema';
+import {
+    isStudentAccountStatus,
+    isStudentRegistrationSource,
+} from '../schemas/student-management-schema';
 import type {
     CreateStudentRequest,
     CreateStudentResponse,
@@ -163,12 +166,24 @@ function parseStudentRoles(rawRoles: unknown): SchoolRole[] {
     return deduped;
 }
 
-function parseRegistrationSource(raw: unknown): StudentRegistrationSource | undefined {
+export function parseStudentRegistrationSource(
+    raw: unknown
+): StudentRegistrationSource | undefined {
     if (raw === undefined || raw === null) return undefined;
-    if (raw === 'SELF_REGISTRATION' || raw === 'ADMIN_ACTIVATION') {
-        return raw;
+    if (typeof raw !== 'string') {
+        throw new ApiError(
+            'Invalid backend student payload: registrationSource must be a recognized string enum.',
+            502
+        );
     }
-    return undefined;
+    const normalized = raw.trim();
+    if (isStudentRegistrationSource(normalized)) {
+        return normalized;
+    }
+    throw new ApiError(
+        `Invalid backend student payload: unrecognized registrationSource '${normalized}'.`,
+        502
+    );
 }
 
 function parseAuditSummary(raw: unknown): StudentAuditSummary | null | undefined {
@@ -252,7 +267,7 @@ function parseStudentDirectoryItem(
         assertNoExposedSensitiveFields(profileSource, 'Student profile summary');
     }
 
-    const registrationSource = parseRegistrationSource(raw.registrationSource);
+    const registrationSource = parseStudentRegistrationSource(raw.registrationSource);
     const activatedAt = parseOptionalNullableString(raw.activatedAt, 'student.activatedAt');
 
     if (raw.status === 'PENDING_ACTIVATION') {
@@ -262,7 +277,7 @@ function parseStudentDirectoryItem(
                 502
             );
         }
-        if (registrationSource === 'SELF_REGISTRATION') {
+        if (registrationSource === 'PUBLIC_SELF_REGISTRATION') {
             throw new ApiError(
                 'Contract violation: Self-registered student cannot use PENDING_ACTIVATION onboarding state.',
                 502
@@ -270,9 +285,12 @@ function parseStudentDirectoryItem(
         }
     }
 
-    if (raw.status === 'PENDING_APPROVAL' && registrationSource === 'ADMIN_ACTIVATION') {
+    if (
+        raw.status === 'PENDING_APPROVAL' &&
+        (registrationSource === 'ADMIN_CREATED' || registrationSource === 'INVITATION')
+    ) {
         throw new ApiError(
-            'Contract violation: Admin activation-link student cannot enter self-registration PENDING_APPROVAL state.',
+            'Contract violation: Admin-created or invited student cannot enter self-registration PENDING_APPROVAL state.',
             502
         );
     }
@@ -512,7 +530,8 @@ export async function getStudentById(
         if (
             !hasPermission(actor, PERMISSIONS.STUDENTS.READ) &&
             (detail.status !== 'PENDING_APPROVAL' ||
-                detail.registrationSource === 'ADMIN_ACTIVATION')
+                detail.registrationSource === 'ADMIN_CREATED' ||
+                detail.registrationSource === 'INVITATION')
         ) {
             throw new ApiError(
                 'Forbidden: Viewing this student record requires students.read.',
@@ -553,9 +572,12 @@ export async function createStudent(
                 502
             );
         }
-        if (detail.registrationSource === 'SELF_REGISTRATION') {
+        if (
+            detail.registrationSource === 'PUBLIC_SELF_REGISTRATION' ||
+            detail.registrationSource === 'INVITATION'
+        ) {
             throw new ApiError(
-                'Contract violation: Admin-created student returned SELF_REGISTRATION source.',
+                `Contract violation: Admin-created student returned ${detail.registrationSource} source instead of ADMIN_CREATED.`,
                 502
             );
         }

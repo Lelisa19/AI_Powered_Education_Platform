@@ -26,7 +26,7 @@ const PRIORITY_STYLES: Record<string, string> = {
 
 const AUTHOR_STYLES: Record<string, string> = {
     PLATFORM_ADMIN: 'border-blue-200 bg-blue-50 text-blue-800',
-    SCHOOL_USER: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+    SCHOOL_STAFF: 'border-emerald-200 bg-emerald-50 text-emerald-800',
     SYSTEM: 'border-gray-200 bg-gray-100 text-gray-700',
 };
 

@@ -5,8 +5,12 @@ import type { PaginationMeta } from '../../../types/api.types';
 import type { ManagedDomain } from '../../domains/types/domain-management.types';
 import type { ManagedTenant } from '../../tenants/types/tenant-management.types';
 import {
+    DATABASE_ONBOARDING_STATUSES,
+    DATABASE_TO_FRONTEND_ONBOARDING_STATUS,
+    FRONTEND_TO_DATABASE_ONBOARDING_STATUS,
     PROPOSED_ONBOARDING_STAGES,
     PROPOSED_ONBOARDING_STATUSES,
+    type DatabaseOnboardingStatus,
     type GuidedSetupSummary,
     type InvitePrimarySchoolAdminRequest,
     type ListOnboardingRecordsQuery,
@@ -25,6 +29,7 @@ import {
 } from '../types/onboarding.types';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DATABASE_ONBOARDING_STATUS_SET = new Set<string>(DATABASE_ONBOARDING_STATUSES);
 const ONBOARDING_STATUS_SET = new Set<string>(PROPOSED_ONBOARDING_STATUSES);
 const ONBOARDING_STAGE_SET = new Set<string>(PROPOSED_ONBOARDING_STAGES);
 
@@ -58,8 +63,45 @@ function assertNonEmptyTrimmed(value: unknown, fieldName: string): string {
     return value.trim();
 }
 
+export function isDatabaseOnboardingStatus(
+    value: unknown
+): value is DatabaseOnboardingStatus {
+    return typeof value === 'string' && DATABASE_ONBOARDING_STATUS_SET.has(value);
+}
+
 export function isProposedOnboardingStatus(value: unknown): value is ProposedOnboardingStatus {
     return typeof value === 'string' && ONBOARDING_STATUS_SET.has(value);
+}
+
+export function mapDatabaseOnboardingStatusToFrontend(
+    status: DatabaseOnboardingStatus
+): ProposedOnboardingStatus {
+    return DATABASE_TO_FRONTEND_ONBOARDING_STATUS[status];
+}
+
+export function serializeFrontendOnboardingStatusToDatabase(
+    status: ProposedOnboardingStatus
+): DatabaseOnboardingStatus {
+    return FRONTEND_TO_DATABASE_ONBOARDING_STATUS[status];
+}
+
+function parseDatabaseOnboardingStatusToFrontend(raw: unknown): ProposedOnboardingStatus {
+    if (typeof raw !== 'string' || raw.trim() === '') {
+        throw new ApiError(
+            'Invalid backend onboarding record: missing onboardingStatus.',
+            502
+        );
+    }
+
+    const normalized = raw.trim().toUpperCase();
+    if (!isDatabaseOnboardingStatus(normalized)) {
+        throw new ApiError(
+            `Invalid backend onboarding record: unrecognized canonical database onboardingStatus '${raw.trim()}'.`,
+            502
+        );
+    }
+
+    return mapDatabaseOnboardingStatusToFrontend(normalized);
 }
 
 export function isProposedOnboardingStage(value: unknown): value is ProposedOnboardingStage {
@@ -308,7 +350,7 @@ function parseSchoolOnboardingRecord(data: unknown): SchoolOnboardingRecord {
     return {
         tenant: parseTenantSummary(tenant),
         primaryDomain: parsePrimaryDomainSummary(primaryDomain),
-        onboardingStatus,
+        onboardingStatus: parseDatabaseOnboardingStatusToFrontend(onboardingStatus),
         currentStage,
         isReadyToLaunch,
         progress: parseProgressSummary(progress),
@@ -463,13 +505,16 @@ export async function listOnboardingRecords(
     }
 
     if (query.onboardingStatus !== undefined) {
-        if (!isProposedOnboardingStatus(query.onboardingStatus)) {
+        if (isProposedOnboardingStatus(query.onboardingStatus)) {
+            params.onboardingStatus = serializeFrontendOnboardingStatusToDatabase(
+                query.onboardingStatus
+            );
+        } else {
             throw new ApiError(
                 `Unsupported onboarding status filter: ${String(query.onboardingStatus)}.`,
                 400
             );
         }
-        params.onboardingStatus = query.onboardingStatus;
     }
 
     if (query.currentStage !== undefined) {

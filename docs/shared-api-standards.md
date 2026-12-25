@@ -3,7 +3,7 @@
 **Document ID**: `Step-8.6B / Doc-1`  
 **Purpose**: Define the authoritative, cross-role REST API protocol, transport, envelope, error, pagination, temporal, monetary, concurrency, idempotency, and file-handling standards for the multi-tenant AI-Powered Educational Management & Learning Platform prior to backend and Prisma implementation.  
 **Scope**: All REST API interactions consumed by the React/TypeScript frontend (`PLATFORM_ADMIN`, `SCHOOL_ADMIN`, `SCHOOL_ACCOUNTANT`, `TEACHER`, `STUDENT`, and public unauthenticated school registration/invitation/website routes) and served by the planned Node.js/Express/TypeScript/PostgreSQL/Prisma backend.  
-**Revision Status**: Draft for Step 8.6B Architectural Review (`2026-12-19`). Backend implementation stubs remain empty (`0` bytes).
+**Revision Status**: Step 8.6D Stage 1.3.1.3 Aligned Specification (`2026-12-25`). Stage 1.3 `backend/prisma/schema.prisma` (`55` models) and Prisma `7.10.1` toolchain/config are authored and verified (`E1`–`E3`, `C1`–`C4`, `ARCH-01`–`ARCH-07`, `PROD-01`–`PROD-09`), while `backend/src/*` runtime implementation stubs (excluding gitignored generated Prisma client), Stage 2 SQL migrations, PostgreSQL bootstrap, roles/grants, RLS policies, DB constraints/triggers, `SECURITY DEFINER` RPCs, and Express backend services remain unimplemented.
 
 ---
 
@@ -33,7 +33,7 @@
 
 ---
 
-## 2. Approved Decisions & Unresolved Assumptions Incorporated
+## 2. Approved Decisions & Deferred Release 2 Scope
 
 | Area | Status | Rule Applied in This Document |
 | :--- | :--- | :--- |
@@ -43,8 +43,8 @@
 | **D. Pagination Envelope** | Approved & Locked | `{ items: T[], pagination: { page, limit, total, totalPages } }` only (`totalPages = 1` when `total === 0`); no competing `data` list wrapper. |
 | **E. Server-Derived Tenant & RLS** | Approved & Locked | `X-Requested-Tenant-Domain` is an untrusted routing hint; server resolves & enforces tenant identity + PostgreSQL `ENABLE`/`FORCE ROW LEVEL SECURITY`. |
 | **F. Period & Enrollment Lifecycles** | Approved & Locked | `PLANNED` permits LMS drafts only; `ACTIVE` required for publishing, attendance, and student submissions; completed student enrollments retain read-only historical learning access. |
-| **Auth Transport** | **Unresolved** | Frontend sends JSON requests via Axios with no client `Authorization` token attachment (implying `HttpOnly` session cookies or proxy-injected auth), and `README.md` marks auth transport `"To be finalized during implementation"`. |
-| **Overpayment / Future Currencies** | **Unresolved** | Existing schemas reject overpayments and hardcode exponent `2` (`ETB`); multi-currency exponents (`0`/`3` decimals) and advance credit remain unresolved product decisions. |
+| **Auth Transport (`ARCH-01`)** | **Approved** | Stateful PostgreSQL-backed sessions (`platform_auth_sessions` / `school_auth_sessions` with SHA-256 token hashes), host-only `HttpOnly; Secure; SameSite=Lax` cookies, CSRF + strict origin check, immediate revocation; frontend Axios clients require `withCredentials: true` + CSRF wiring prior to integration. |
+| **Overpayment (`PROD-01`)** | **Approved** | Release 1 strictly rejects `amountMinor > outstandingBalanceMinor` and `> selectedFee.remainingMinor` (`400`/`409`); no advance-credit wallet in Release 1. *(Future `0`/`3`-decimal currency exponents remain a Release 2 extension.)* |
 
 ---
 
@@ -158,19 +158,47 @@ Inspecting `frontend/src/services/api/api-error.ts` confirms the frontend expect
 
 ## 7. Authentication & Tenant Context Derivation
 
-### 7.1 Authentication Expectations & Unresolved Transport
-- **Confirmed Frontend Assumptions**:
-  - `apiClient` (`axios.create`) uses `baseURL: env.API_BASE_URL`, `timeout: 15000`, `Content-Type: application/json`, and does **not** inject `Authorization: Bearer ...` headers or manage tokens in `localStorage`/`sessionStorage`.
+### 7.1 Authentication Expectations (`ARCH-01` Approved)
+- **Current Frontend Client Baseline (`api-client.ts` & `upload-client.ts`)**:
+  - `apiClient` and `uploadApiClient` attach `X-Requested-Tenant-Domain` and do not store tokens in `localStorage`/`sessionStorage`, and currently do **not** yet set `withCredentials: true`.
   - Session lifecycle routes are `POST /auth/login`, `POST /auth/register`, `POST /auth/logout`, and `GET /auth/me`.
   - Frontend `logout()` clears local state even if `POST /auth/logout` fails remotely.
-- **Unresolved Backend Transport Decision**: Whether backend authentication uses `HttpOnly; Secure; SameSite=Lax/Strict` session cookies (plus `withCredentials: true` and CSRF protection if cross-origin) OR JWT cookies/tokens remains **explicitly unresolved** (`README.md:110`, pending Step 8.6C / Auth ADR). Wait before choosing CSRF mechanics until cookie/origin topology is finalized.
+- **Approved Backend & Client Integration Contract (`ARCH-01`)**:
+  - Stateful PostgreSQL sessions stored separately in `platform_auth_sessions` (Tier 1) and `school_auth_sessions` (Tier 3 under `ENABLE/FORCE ROW LEVEL SECURITY`) keeping **SHA-256 session-token hashes** only (never raw tokens).
+  - Transport uses **host-only `HttpOnly; Secure; SameSite=Lax` cookies** (no wildcard `Domain` attribute), paired with **CSRF token protection and strict `Origin` validation** on state-changing requests.
+  - Resolve verified tenant domain **before** opening `withTenantTransaction` to look up `school_auth_sessions`.
+  - Revoke sessions immediately on logout, staff `INACTIVE`, student `SUSPENDED`, or successful password-reset completion.
+  - Prior to backend integration (`Stage 9`), `apiClient` & `uploadApiClient` must enable `withCredentials: true` and send the agreed CSRF token header.
 
-### 7.2 Server-Derived Tenant Context
-- `apiClient` and `uploadApiClient` attach `X-Requested-Tenant-Domain: window.location.hostname`.
-- **Mandatory Backend Rule**:
-  1. Treat `X-Requested-Tenant-Domain` strictly as an **untrusted routing hint**. Validate the incoming request host (or proxy-forwarded host within a trusted reverse-proxy boundary) against the verified `domains` table (`verificationStatus === 'VERIFIED'` AND `status === 'ACTIVE'`, plus `tenant.status === 'ACTIVE'` where applicable).
-  2. Never accept `tenantId` from request body, query string, or client headers as authorization for `SCHOOL_ADMIN`, `SCHOOL_ACCOUNTANT`, `TEACHER`, or `STUDENT` requests. Derive `tenantId` strictly from the verified session + domain resolution, reject mismatches (`403`), and bind PostgreSQL `SET LOCAL app.current_tenant_id` per transaction.
-  3. Require `accountType === 'PLATFORM' && tenantId === null` for `PLATFORM_ADMIN` operations; audit any explicit `targetTenantId` action in `platform_audit_logs`.
+### 7.2 Server-Derived Tenant Context (`ARCH-05` Approved)
+- **Mandatory Backend & Proxy Rules**:
+  1. Deploy behind a **same-origin edge reverse proxy** forwarding authoritative `Host` or edge-overwritten `X-Forwarded-Host` validated strictly via a **proxy IP/CIDR `trust proxy` allowlist** (**never use `app.set('trust proxy', true)`**). Use Vite `/api` proxy for local development so cookies remain same-origin (`SameSite=Lax`).
+  2. Treat client-sent `X-Requested-Tenant-Domain` strictly as an **untrusted routing hint** — never as authorization authority. Resolve only `verification_status === 'VERIFIED' && operational_status === 'ACTIVE'` domains from PostgreSQL `domains` (plus active tenant check).
+  3. Never accept `tenantId` from request body, query string, or client headers as authorization for `SCHOOL_*`, `TEACHER`, or `STUDENT` requests. Verify `session.tenantId === resolvedDomain.tenantId` (`403` fail-closed on mismatch) and bind PostgreSQL `set_config('app.current_tenant_id', $1, true)` inside `$transaction`.
+  4. Require `accountType === 'PLATFORM' && tenantId === null` for `PLATFORM_ADMIN` operations and verify `platform_auth_sessions`; audit all cross-tenant platform mutations in `platform_audit_logs`.
+
+### 7.3 Password Reset Policy & Configuration Contract (Approved `E1`–`E3`)
+*(Policy & schema baseline only — reset endpoints, email delivery, and rate-limiting middleware are intentionally deferred until authentication implementation stage).*
+
+- **Strict Platform vs. School Separation (`E1`, `E2`)**:
+  - **Platform Admin Reset (`platform_password_reset_tokens`)**: Tier 1 global flow scoped exclusively to `PLATFORM_ADMIN` accounts with `status === 'ACTIVE'` on verified platform admin domains (`tenantId === null`).
+  - **School Self-Service Password Reset (`school_password_reset_tokens`)**: Tier 3 RLS-protected flow scoped exclusively to verified school tenants (`tenant_id`) for `account_status === 'ACTIVE'` accounts holding one or more of the **four approved school roles**: **`SCHOOL_ADMIN`**, **`SCHOOL_ACCOUNTANT`**, **`TEACHER`**, and **`STUDENT`** (do **not** add Parent/Guardian or other uncontracted roles).
+- **Cryptographic Token & Revocation Guarantees (`E1`)**:
+  - Approved token TTL: **30 minutes** (`expires_at = created_at + 30 min`, `CHECK (expires_at > created_at)`).
+  - Persist **SHA-256 token hashes** only (`token_hash CHAR(64)`). Never persist or log raw reset tokens in database tables or `outbox_events` payloads.
+  - **On Reset Token Issuance (Request)**: Atomically revoke **only sibling unconsumed reset tokens** (`revoked_at`) for that account. Do **NOT** revoke active authentication sessions (`platform_auth_sessions` / `school_auth_sessions`) when issuing a reset token, so unauthenticated reset requests cannot force-logout active users.
+  - **On Successful Password-Reset Completion**: Enforce **one-time consumption** (`consumed_at` timestamp; replay rejected), revoke any remaining sibling unconsumed reset tokens (`revoked_at`), and **immediately revoke all active authentication sessions** (`platform_auth_sessions` or `school_auth_sessions`) for that account inside the same atomic transaction.
+- **Anti-Enumeration & Configurable Throttling (`E3`)**:
+  - All externally observable reset request responses MUST return an identical HTTP status and generic acknowledgment body regardless of whether the submitted email exists, is registered under that tenant, is `ACTIVE`, or is inactive/suspended/unactivated/ineligible.
+  - Handlers MUST also equalize response timing and dispatch mail asynchronously via `outbox_events` so timing differences do not disclose account existence or eligibility.
+  - Cooldown and rate limits MUST be **independently configurable** for Platform vs. School reset flows. Numerical cooldown durations, request caps, and window durations remain unapproved and require explicit production configuration prior to runtime implementation (password-reset endpoints, rate-limiting middleware, and session-revocation handlers are not yet implemented).
+
+| Configuration | Purpose | Scope | Value status |
+| :--- | :--- | :--- | :--- |
+| Request cooldown | Minimum interval between requests | Platform / School *(independently configurable)* | Requires configuration |
+| Request rate limit | Maximum requests per defined window | Platform / School *(independently configurable)* | Requires configuration |
+| Rate-limit window | Period over which request counts are evaluated | Platform / School *(independently configurable)* | Requires configuration |
+| Token TTL | Reset token lifetime | Platform / School *(separate systems)* | Approved: 30 minutes |
 
 ---
 
@@ -213,7 +241,7 @@ Per Approved Decision B:
   2. Existing frontend platform limits bound individual payment and fee validation to `FINANCE_LIMITS.AMOUNT_MAX = 10_000_000` (`1,000,000,000` minor units; `FINANCE_AMOUNT_MAX_MINOR` in `student-portal-schema.ts`).
   3. **Canonical Safe-Integer Contract for v1**: API DTOs serialize `*Minor` as JSON `number` **strictly guarded** by server and client `Number.isSafeInteger(val) && val >= 0 && val <= PLATFORM_FINANCE_AGGREGATE_MAX_MINOR` (recommended platform cap `<= Number.MAX_SAFE_INTEGER`, single transaction cap `1_000_000_000` minor units). If any future institutional aggregate risks exceeding `Number.MAX_SAFE_INTEGER`, a separate explicit `bigintDecimalString` (`*MinorStr?: string`) field migration via v2 is required rather than silent precision loss.
   4. **Multi-Currency Assumption (Unresolved Product Extension)**: Existing formatters scale by `100` (2 decimal places for `ETB`). Future support for `0`-decimal (`JPY`) or `3`-decimal (`KWD`) currencies requires an authoritative server currency-exponent table rather than dividing by `100`.
-  5. **Overpayment & Advance Credit**: Unresolved unless existing rules apply — current frontend schemas reject `amountMinor > outstandingBalanceMinor` and `amountMinor > selectedFee.remainingMinor`. Backend v1 should match this strict rejection until an advance-credit ledger feature is specified.
+  5. **Overpayment & Advance Credit (`PROD-01` Approved)**: Release 1 strictly rejects `amountMinor > outstandingBalanceMinor` and `amountMinor > selectedFee.remainingMinor` (`400`/`409`), keeping advance-credit wallets out of Release 1. *(Non-2-decimal currency exponent support remains a Release 2 extension.)*
 
 ---
 
@@ -230,9 +258,10 @@ Per Approved Decision B:
 
 ### 11.2 Concurrency & Optimistic Locking
 - Transactional DB locking (`SELECT ... FOR UPDATE` / serializable isolation) is mandatory for:
-  - Payment creation & payment verification/rejection (preventing double-verification or concurrent over-payment).
-  - Grade-based enrollment activation (`max 1 ACTIVE per academic year`) and Program Change Request decisions.
-  - Attendance initial session creation (unique `(tenant_id, offering_id, attendance_date)` returning `409 Conflict` if already created by co-instructor).
+  - Payment creation & payment verification/rejection (13-step deterministic financial lock sequence preventing double-verification or concurrent over-payment).
+  - Academic year single-`ACTIVE`-year enforcement (`uq_academic_year_single_active` per `PROD-03`) alongside `PLANNED` year creation.
+  - Section capacity reservation (`academic_sections FOR UPDATE` across `PENDING` + `ACTIVE` enrollments per `PROD-06`), grade-based enrollment activation (`max 1 ACTIVE per academic year`), and Program Change Request decisions.
+  - Attendance initial session creation (`UNIQUE (tenant_id, offering_id, attendance_date)` returning `409 Conflict` if already created) and `ACTIVE`-term corrections appending `attendance_revisions` (`PROD-04`).
 - Recommend adding `version` / `updatedAt` preconditions (`If-Match` or expected version) on concurrent co-instructor gradebook/assessment/website edits to avoid silent lost updates.
 
 ### 11.3 Cancellation Behavior
@@ -245,7 +274,8 @@ Per Approved Decision B:
 
 ## 12. File Uploads & Receipt Handling
 
-- **Multipart Client**: `uploadFile` (`upload-client.ts`) uses `multipart/form-data` (`timeout: 60000`) with `X-Requested-Tenant-Domain`.
+- **Private S3-Compatible Storage Separation (`ARCH-03` Approved)**: Private payment receipts (`payment_receipts`) and intentionally public branding files (`school_media_assets`) use separate S3/MinIO buckets/ACLs (`MinIO` in local dev) storing internal storage keys strictly in PostgreSQL. Verify tenant ownership & permissions before receipt access and serve via short-lived `https:` signed URLs (`<= 5 min`) or authenticated download streams without exposing `FORBIDDEN_RECEIPT_STORAGE_KEYS`.
+- **Multipart Client**: `uploadFile` (`upload-client.ts`) uses `multipart/form-data` (`timeout: 60000`) with `withCredentials: true` + CSRF support (`ARCH-01`) and `X-Requested-Tenant-Domain` (untrusted hint).
 - **Upload Limits & Types**:
   - Payment Receipts (`POST /finance/payments/:paymentId/receipt`): max `10 MB`, strictly `image/jpeg`, `image/png`, `image/webp`, `application/pdf` (extension + magic-byte signature validation on server; filename sanitized).
   - School Branding Logo (`POST /school/branding/logo`): max `2 MB`, strictly safe raster image MIME types (`png`/`jpeg`/`webp`; reject inline `svg+xml` unless explicitly sanitized to prevent stored XSS).

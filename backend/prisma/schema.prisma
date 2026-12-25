@@ -1,0 +1,1854 @@
+// ============================================================================
+// AI-Powered Educational Management & Learning Assistant — Release 1 Schema
+// ============================================================================
+// Prisma ORM 7 (PostgreSQL 17, ESM prisma-client output -> ../src/generated/prisma)
+//
+// Security & Integrity Baseline (Approved PROD-01..PROD-09 & ARCH-01..ARCH-07):
+// - Tier 1 (Global Control Plane): 8 models (7 core + PlatformPasswordResetToken)
+// - Tier 2 (Global / Cross-Tenant Bridged): 7 models
+// - Tier 3 (Strictly Tenant-Owned, tenant_id NOT NULL + FORCE RLS):
+//   40 models (39 core + SchoolPasswordResetToken)
+// - Release 1 Total: 55 models (zero Release 2 / AI / pgvector models)
+//
+// NOTE: Companion SQL migrations (Stage 2) remain mandatory for PostgreSQL RLS
+// (ENABLE + FORCE ROW LEVEL SECURITY + policies), database roles & grants,
+// partial unique/covering indexes (e.g., uq_academic_year_single_active,
+// idx_enrollments_section_capacity, idx_payments_verified_balance), btree_gist
+// term exclusion, CHECK & MATCH SIMPLE pairing guards, REVOKE UPDATE/DELETE
+// Class 1 immutability, payments BEFORE UPDATE triggers, and platform_rpc.*
+// SECURITY DEFINER routines.
+// ============================================================================
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ============================================================================
+// SHARED ENUMS
+// ============================================================================
+
+enum PlatformAdminStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED
+  REVOKED
+}
+
+enum TenantStatus {
+  PROVISIONING
+  ACTIVE
+  SUSPENDED
+  ARCHIVED
+}
+
+enum DomainClassification {
+  PLATFORM
+  SCHOOL
+}
+
+enum DomainVerificationStatus {
+  UNVERIFIED
+  PENDING_VERIFICATION
+  VERIFIED
+  FAILED
+}
+
+enum DomainOperationalStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum SchoolOnboardingStatus {
+  NOT_STARTED
+  INVITE_PENDING
+  IN_PROGRESS
+  READY
+  LAUNCHED
+}
+
+enum WebsitePublicationStatus {
+  UNPUBLISHED
+  DRAFT_CHANGES
+  PUBLISHED
+}
+
+enum SchoolMediaAssetKind {
+  SCHOOL_LOGO
+  SCHOOL_FAVICON
+  WEBSITE_IMAGE
+}
+
+enum UserAccountStatus {
+  PENDING_ACTIVATION
+  PENDING_APPROVAL
+  ACTIVE
+  SUSPENDED
+  REJECTED
+  INACTIVE
+}
+
+enum SchoolRoleKey {
+  SCHOOL_ADMIN
+  SCHOOL_ACCOUNTANT
+  TEACHER
+  STUDENT
+}
+
+enum StudentRegistrationSource {
+  ADMIN_CREATED
+  PUBLIC_SELF_REGISTRATION
+  INVITATION
+}
+
+enum AcademicCalendarStatus {
+  PLANNED
+  ACTIVE
+  COMPLETED
+  ARCHIVED
+}
+
+enum AcademicUnitStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum ProgramType {
+  GRADE_BASED
+  SKILL_BASED
+}
+
+enum OfferingLifecycleStatus {
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
+enum CourseOfferingScope {
+  PROGRAM_COURSE
+  STANDALONE_COURSE
+}
+
+enum EnrollmentType {
+  GRADE_BASED_PROGRAM
+  SKILL_BASED_PROGRAM
+  STANDALONE_COURSE
+}
+
+enum EnrollmentLifecycleStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+  COMPLETED
+  WITHDRAWN
+  REJECTED
+}
+
+enum ProgramChangeRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum CourseworkStatus {
+  DRAFT
+  PUBLISHED
+  CLOSED
+}
+
+enum SubmissionStatus {
+  SUBMITTED
+  LATE
+  GRADED
+  RETURNED
+}
+
+enum AssessmentKind {
+  QUIZ
+  EXAM
+  TEST
+  PROJECT
+  PRACTICAL
+}
+
+enum AssessmentStatus {
+  DRAFT
+  PUBLISHED
+  CLOSED
+  CANCELLED
+}
+
+enum AssessmentScoreEntryStatus {
+  UNGRADED
+  SCORED
+  ABSENT
+  EXEMPT
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+  EXCUSED
+}
+
+enum AttendanceCorrectionMode {
+  ACTIVE_TERM_TEACHER
+  POST_COMPLETION_EXCEPTION
+}
+
+enum AnnouncementStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum FeeCategory {
+  PROGRAM_TUITION
+  COURSE_FEE
+  REGISTRATION_FEE
+  EXAM_FEE
+  OTHER
+}
+
+enum FeeAssignmentStatus {
+  UNPAID
+  PARTIALLY_PAID
+  PAID
+  WAIVED
+}
+
+enum PaymentMethod {
+  TELEBIRR
+  CBE_BIRR
+  PAGUME
+  CASH
+  BANK_TRANSFER
+}
+
+enum PaymentStatus {
+  PENDING_VERIFICATION
+  VERIFIED
+  REJECTED
+}
+
+enum PaymentVerificationDecision {
+  APPROVE
+  REJECT
+}
+
+enum AuditOutcome {
+  SUCCESS
+  FAILURE
+  DENIED
+}
+
+enum AuditActorType {
+  PLATFORM_ADMIN
+  SYSTEM
+}
+
+enum SupportTicketCategory {
+  ONBOARDING
+  DOMAIN_DNS
+  ACCESS_ACCOUNT
+  TECHNICAL_ISSUE
+  BILLING_SUBSCRIPTION
+  GENERAL
+}
+
+enum SupportTicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum SupportTicketStatus {
+  OPEN
+  IN_PROGRESS
+  AWAITING_SCHOOL
+  RESOLVED
+  CLOSED
+}
+
+enum SupportMessageAuthorType {
+  PLATFORM_ADMIN
+  SCHOOL_STAFF
+  SYSTEM
+}
+
+enum OutboxEventStatus {
+  PENDING
+  PROCESSING
+  PROCESSED
+  FAILED
+  DEAD_LETTER
+}
+
+// ============================================================================
+// TIER 1 — STRICTLY GLOBAL CONTROL PLANE (8 MODELS; NO tenant_id COLUMN)
+// ============================================================================
+
+model PlatformAdmin {
+  id               String              @id @default(uuid()) @db.Uuid
+  email            String              @db.VarChar(254)
+  emailNormalized  String              @unique(map: "uq_platform_admins_email_norm") @map("email_normalized") @db.VarChar(254)
+  firstName        String              @map("first_name") @db.VarChar(100)
+  lastName         String              @map("last_name") @db.VarChar(100)
+  isSuperAdmin     Boolean             @default(false) @map("is_super_admin")
+  status           PlatformAdminStatus @default(ACTIVE)
+  createdByAdminId String?             @map("created_by_admin_id") @db.Uuid
+  lastLoginAt      DateTime?           @map("last_login_at") @db.Timestamptz
+  disabledAt       DateTime?           @map("disabled_at") @db.Timestamptz
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime            @updatedAt @map("updated_at") @db.Timestamptz
+
+  createdByAdmin        PlatformAdmin?                      @relation("PlatformAdminCreator", fields: [createdByAdminId], references: [id], onDelete: Restrict, map: "fk_platform_admins_created_by")
+  createdAdmins         PlatformAdmin[]                     @relation("PlatformAdminCreator")
+  credential            PlatformAdminCredential?
+  restrictedPermissions PlatformAdminRestrictedPermission[] @relation("RestrictedAdmin")
+  updatedRestrictions   PlatformAdminRestrictedPermission[] @relation("RestrictionUpdatedBy")
+  sentInvitations       PlatformAdminInvitation[]           @relation("PlatformInviteSentBy")
+  acceptedInvitations   PlatformAdminInvitation[]           @relation("PlatformInviteAcceptedBy")
+  updatedSettings       PlatformSettings[]                  @relation("PlatformSettingsUpdatedBy")
+  authSessions          PlatformAuthSession[]
+  passwordResetTokens   PlatformPasswordResetToken[]
+  createdTenants        Tenant[]                            @relation("TenantCreatedByAdmin")
+  primaryAdminInvites   PrimaryAdminInvitation[]            @relation("PrimaryAdminInvitedBy")
+  assignedTickets       SupportTicket[]                     @relation("SupportTicketAssignee")
+
+  @@index([status, createdAt(sort: Desc), id(sort: Asc)], map: "idx_platform_admins_status_created")
+  @@map("platform_admins")
+}
+
+model PlatformAdminCredential {
+  platformAdminId   String    @id @map("platform_admin_id") @db.Uuid
+  passwordHash      String    @map("password_hash") @db.Text
+  passwordUpdatedAt DateTime  @default(now()) @map("password_updated_at") @db.Timestamptz
+  failedAttempts    Int       @default(0) @map("failed_attempts")
+  lockedUntil       DateTime? @map("locked_until") @db.Timestamptz
+
+  platformAdmin PlatformAdmin @relation(fields: [platformAdminId], references: [id], onDelete: Cascade, map: "fk_platform_admin_cred_admin")
+
+  @@map("platform_admin_credentials")
+}
+
+model PlatformAdminRestrictedPermission {
+  id               String   @id @default(uuid()) @db.Uuid
+  platformAdminId  String   @map("platform_admin_id") @db.Uuid
+  permissionKey    String   @map("permission_key") @db.VarChar(100)
+  updatedByAdminId String   @map("updated_by_admin_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  platformAdmin  PlatformAdmin @relation("RestrictedAdmin", fields: [platformAdminId], references: [id], onDelete: Cascade, map: "fk_plat_restrict_admin")
+  updatedByAdmin PlatformAdmin @relation("RestrictionUpdatedBy", fields: [updatedByAdminId], references: [id], onDelete: Restrict, map: "fk_plat_restrict_updated_by")
+
+  @@unique([platformAdminId, permissionKey], map: "uq_plat_restrict_admin_perm")
+  @@map("platform_admin_restricted_permissions")
+}
+
+model PlatformAdminInvitation {
+  id                    String           @id @default(uuid()) @db.Uuid
+  email                 String           @db.VarChar(254)
+  emailNormalized       String           @map("email_normalized") @db.VarChar(254)
+  firstName             String           @map("first_name") @db.VarChar(100)
+  lastName              String           @map("last_name") @db.VarChar(100)
+  restrictedPermissions String[]         @default([]) @map("restricted_permissions") @db.VarChar(100)
+  tokenHash             String           @unique(map: "uq_plat_admin_invite_token_hash") @map("token_hash") @db.Char(64)
+  status                InvitationStatus @default(PENDING)
+  expiresAt             DateTime         @map("expires_at") @db.Timestamptz
+  invitedByAdminId      String           @map("invited_by_admin_id") @db.Uuid
+  acceptedAt            DateTime?        @map("accepted_at") @db.Timestamptz
+  acceptedAdminId       String?          @map("accepted_admin_id") @db.Uuid
+  revokedAt             DateTime?        @map("revoked_at") @db.Timestamptz
+  revokeReason          String?          @map("revoke_reason") @db.VarChar(500)
+  createdAt             DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  invitedByAdmin PlatformAdmin  @relation("PlatformInviteSentBy", fields: [invitedByAdminId], references: [id], onDelete: Restrict, map: "fk_plat_invite_invited_by")
+  acceptedAdmin  PlatformAdmin? @relation("PlatformInviteAcceptedBy", fields: [acceptedAdminId], references: [id], onDelete: Restrict, map: "fk_plat_invite_accepted_admin")
+
+  // Companion SQL:
+  // CHECK ((status = 'ACCEPTED' AND accepted_admin_id IS NOT NULL) OR (status <> 'ACCEPTED' AND accepted_admin_id IS NULL));
+  // PARTIAL UNIQUE (email_normalized) WHERE status = 'PENDING' (many-to-one historical invitations per acceptedAdminId)
+  @@index([emailNormalized, status], map: "idx_plat_invite_email_status")
+  @@index([acceptedAdminId], map: "idx_plat_invite_accepted_admin")
+  @@map("platform_admin_invitations")
+}
+
+model PlatformSettings {
+  id                       Int      @id @default(1) @db.SmallInt
+  platformDisplayName      String   @map("platform_display_name") @db.VarChar(150)
+  supportContactEmail      String   @map("support_contact_email") @db.VarChar(254)
+  supportContactInfo       String?  @map("support_contact_info") @db.VarChar(500)
+  publicWebsiteUrl         String?  @map("public_website_url") @db.VarChar(2048)
+  publicWebsiteDescription String?  @map("public_website_description") @db.VarChar(2000)
+  defaultTimezone          String?  @map("default_timezone") @db.VarChar(64)
+  defaultLocale            String?  @map("default_locale") @db.VarChar(20)
+  maintenanceModeEnabled   Boolean  @default(false) @map("maintenance_mode_enabled")
+  maintenanceNotice        String?  @map("maintenance_notice") @db.VarChar(1000)
+  updatedByAdminId         String?  @map("updated_by_admin_id") @db.Uuid
+  updatedAt                DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  updatedByAdmin PlatformAdmin? @relation("PlatformSettingsUpdatedBy", fields: [updatedByAdminId], references: [id], onDelete: Restrict, map: "fk_platform_settings_updated_by")
+
+  // Companion SQL: CHECK (id = 1)
+  @@map("platform_settings")
+}
+
+model PlatformAuthSession {
+  id              String    @id @default(uuid()) @db.Uuid
+  platformAdminId String    @map("platform_admin_id") @db.Uuid
+  tokenHash       String    @unique(map: "uq_plat_auth_sessions_token_hash") @map("token_hash") @db.Char(64)
+  expiresAt       DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt       DateTime? @map("revoked_at") @db.Timestamptz
+  lastSeenAt      DateTime? @map("last_seen_at") @db.Timestamptz
+  revokeReason    String?   @map("revoke_reason") @db.VarChar(120)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  platformAdmin PlatformAdmin @relation(fields: [platformAdminId], references: [id], onDelete: Cascade, map: "fk_plat_auth_session_admin")
+
+  @@index([platformAdminId, revokedAt, expiresAt], map: "idx_plat_auth_sessions_admin_active")
+  @@map("platform_auth_sessions")
+}
+
+model PlatformPasswordResetToken {
+  id              String    @id @default(uuid()) @db.Uuid
+  platformAdminId String    @map("platform_admin_id") @db.Uuid
+  tokenHash       String    @unique(map: "uq_plat_pw_reset_token_hash") @map("token_hash") @db.Char(64)
+  expiresAt       DateTime  @map("expires_at") @db.Timestamptz
+  consumedAt      DateTime? @map("consumed_at") @db.Timestamptz
+  revokedAt       DateTime? @map("revoked_at") @db.Timestamptz
+  revokeReason    String?   @map("revoke_reason") @db.VarChar(120)
+  requestedIp     String?   @map("requested_ip") @db.Inet
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  platformAdmin PlatformAdmin @relation(fields: [platformAdminId], references: [id], onDelete: Cascade, map: "fk_plat_pw_reset_admin")
+
+  // Companion SQL:
+  // CHECK (expires_at > created_at);
+  // CHECK (consumed_at IS NULL OR consumed_at >= created_at);
+  // PARTIAL ACTIVE INDEX (platform_admin_id, expires_at) WHERE consumed_at IS NULL AND revoked_at IS NULL;
+  // Reset policy (E1-E3): 30-min approved TTL, ACTIVE PlatformAdmin only (separate from school reset);
+  // token issuance revokes sibling unconsumed reset tokens only (not active sessions); successful reset completion
+  // consumes token and revokes existing platform_auth_sessions + sibling reset tokens; zero raw tokens in outbox_events;
+  // identical non-enumerating status/body + timing-difference mitigation; configurable platform cooldown/rate-limit parameters (runtime deferred)
+  @@index([platformAdminId, expiresAt], map: "idx_plat_pw_reset_admin_exp")
+  @@map("platform_password_reset_tokens")
+}
+
+model Tenant {
+  id               String       @id @default(uuid()) @db.Uuid
+  slug             String       @unique(map: "uq_tenants_slug") @db.VarChar(80)
+  name             String       @db.VarChar(150)
+  status           TenantStatus @default(PROVISIONING)
+  contactEmail     String?      @map("contact_email") @db.VarChar(254)
+  suspendedAt      DateTime?    @map("suspended_at") @db.Timestamptz
+  suspendedReason  String?      @map("suspended_reason") @db.VarChar(500)
+  archivedAt       DateTime?    @map("archived_at") @db.Timestamptz
+  createdByAdminId String?      @map("created_by_admin_id") @db.Uuid
+  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime     @updatedAt @map("updated_at") @db.Timestamptz
+
+  createdByAdmin        PlatformAdmin?           @relation("TenantCreatedByAdmin", fields: [createdByAdminId], references: [id], onDelete: Restrict, map: "fk_tenants_created_by_admin")
+  domains               Domain[]
+  primaryAdminInvites   PrimaryAdminInvitation[]
+  onboardingState       SchoolOnboardingState?
+  auditLogs             PlatformAuditLog[]       @relation("AuditTargetTenant")
+  supportTickets        SupportTicket[]
+  outboxEvents          OutboxEvent[]
+  schoolProfile         SchoolProfile?
+  schoolSetting         SchoolSetting?
+  schoolWebsite         SchoolWebsite?
+  schoolMediaAssets     SchoolMediaAsset[]
+  users                 User[]
+  staffInvitations      StaffInvitation[]
+  academicYears         AcademicYear[]
+  academicClasses       AcademicClass[]
+  programs              Program[]
+  courses               Course[]
+  courseOfferings       CourseOffering[]
+  studentEnrollments    StudentEnrollment[]
+  courseworkAssignments CourseworkAssignment[]
+  assessments           Assessment[]
+  attendanceSessions    AttendanceSession[]
+  courseAnnouncements   CourseAnnouncement[]
+  feeAssignments        FeeAssignment[]
+  payments              Payment[]
+
+  @@index([status, createdAt(sort: Desc), id(sort: Asc)], map: "idx_tenants_status_created")
+  @@map("tenants")
+}
+
+// ============================================================================
+// TIER 2 — GLOBAL / CROSS-TENANT BRIDGED MODELS (7 MODELS)
+// ============================================================================
+
+model Domain {
+  id                    String                   @id @default(uuid()) @db.Uuid
+  tenantId              String?                  @map("tenant_id") @db.Uuid
+  hostname              String                   @db.VarChar(255)
+  hostnameNormalized    String                   @unique(map: "uq_domains_hostname_norm") @map("hostname_normalized") @db.VarChar(255)
+  classification        DomainClassification
+  verificationStatus    DomainVerificationStatus @default(UNVERIFIED) @map("verification_status")
+  operationalStatus     DomainOperationalStatus  @default(INACTIVE) @map("operational_status")
+  isPrimary             Boolean                  @default(false) @map("is_primary")
+  verificationTokenHash String?                  @map("verification_token_hash") @db.Char(64)
+  verificationFailure   String?                  @map("verification_failure") @db.VarChar(500)
+  verifiedAt            DateTime?                @map("verified_at") @db.Timestamptz
+  disableReason         String?                  @map("disable_reason") @db.VarChar(500)
+  createdAt             DateTime                 @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime                 @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_domains_tenant")
+
+  // Companion SQL:
+  // CHECK ((classification = 'PLATFORM' AND tenant_id IS NULL) OR (classification = 'SCHOOL' AND tenant_id IS NOT NULL))
+  // PARTIAL UNIQUE (tenant_id) WHERE is_primary = true AND tenant_id IS NOT NULL
+  @@index([tenantId, operationalStatus, isPrimary], map: "idx_domains_tenant_op_primary")
+  @@map("domains")
+}
+
+model PrimaryAdminInvitation {
+  id               String           @id @default(uuid()) @db.Uuid
+  tenantId         String           @map("tenant_id") @db.Uuid
+  email            String           @db.VarChar(254)
+  emailNormalized  String           @map("email_normalized") @db.VarChar(254)
+  firstName        String           @map("first_name") @db.VarChar(100)
+  lastName         String           @map("last_name") @db.VarChar(100)
+  tokenHash        String           @unique(map: "uq_primary_invite_token_hash") @map("token_hash") @db.Char(64)
+  status           InvitationStatus @default(PENDING)
+  expiresAt        DateTime         @map("expires_at") @db.Timestamptz
+  sentAt           DateTime?        @map("sent_at") @db.Timestamptz
+  invitedByAdminId String           @map("invited_by_admin_id") @db.Uuid
+  acceptedAt       DateTime?        @map("accepted_at") @db.Timestamptz
+  acceptedByUserId String?          @map("accepted_by_user_id") @db.Uuid
+  revokedAt        DateTime?        @map("revoked_at") @db.Timestamptz
+  revokeReason     String?          @map("revoke_reason") @db.VarChar(500)
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant         Tenant        @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_primary_invite_tenant")
+  invitedByAdmin PlatformAdmin @relation("PrimaryAdminInvitedBy", fields: [invitedByAdminId], references: [id], onDelete: Restrict, map: "fk_primary_invite_admin")
+  // Note (ARCH-06): edu_platform_service has zero grants on users and must never .include acceptedByUser;
+  // populated strictly inside school tenant context during primary admin activation.
+  acceptedByUser User?         @relation("PrimaryAdminAcceptedBy", fields: [tenantId, acceptedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_primary_invite_accepted_user")
+
+  // Companion SQL:
+  // Dual-policy ENABLE/FORCE RLS for platform vs school-domain activation
+  // CHECK ((status = 'ACCEPTED' AND accepted_by_user_id IS NOT NULL) OR (status <> 'ACCEPTED' AND accepted_by_user_id IS NULL))
+  // PARTIAL UNIQUE (tenant_id) WHERE status = 'PENDING'
+  @@unique([tenantId, id], map: "uq_primary_invite_tenant_id")
+  @@index([tenantId, status], map: "idx_primary_invite_tenant_status")
+  @@map("primary_admin_invitations")
+}
+
+model SchoolOnboardingState {
+  tenantId            String                 @id @map("tenant_id") @db.Uuid
+  onboardingStatus    SchoolOnboardingStatus @default(NOT_STARTED) @map("onboarding_status")
+  currentStage        String                 @default("SCHOOL_PROVISIONED") @map("current_stage") @db.VarChar(60)
+  hasVerifiedDomain   Boolean                @default(false) @map("has_verified_domain")
+  hasPrimaryAdmin     Boolean                @default(false) @map("has_primary_admin")
+  hasSchoolProfile    Boolean                @default(false) @map("has_school_profile")
+  hasAcademicSetup    Boolean                @default(false) @map("has_academic_setup")
+  hasPublishedWebsite Boolean                @default(false) @map("has_published_website")
+  completedAt         DateTime?              @map("completed_at") @db.Timestamptz
+  updatedAt           DateTime               @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_onboarding_state_tenant")
+
+  // Companion SQL (ARCH-06): ENABLE + FORCE ROW LEVEL SECURITY (CURRENT_USER = 'edu_platform_service' OR app.current_tenant_id)
+  @@index([onboardingStatus, currentStage, tenantId], map: "idx_onboarding_status_stage")
+  @@map("school_onboarding_states")
+}
+
+model PlatformAuditLog {
+  id               String         @id @default(uuid()) @db.Uuid
+  action           String         @db.VarChar(100)
+  category         String         @db.VarChar(40)
+  outcome          AuditOutcome
+  actorType        AuditActorType @map("actor_type")
+  actorId          String?        @map("actor_id") @db.Uuid
+  actorEmail       String?        @map("actor_email") @db.VarChar(254)
+  targetTenantId   String?        @map("target_tenant_id") @db.Uuid
+  targetEntityType String?        @map("target_entity_type") @db.VarChar(80)
+  targetEntityId   String?        @map("target_entity_id") @db.Uuid
+  requestId        String?        @map("request_id") @db.VarChar(100)
+  ipAddress        String?        @map("ip_address") @db.Inet
+  summary          String?        @db.VarChar(500)
+  metadata         Json?          @db.JsonB
+  occurredAt       DateTime       @default(now()) @map("occurred_at") @db.Timestamptz
+
+  targetTenant Tenant? @relation("AuditTargetTenant", fields: [targetTenantId], references: [id], onDelete: Restrict, map: "fk_platform_audit_target_tenant")
+
+  // Companion SQL: Class 1 REVOKE UPDATE, DELETE, TRUNCATE; conditional partial indexes on target_tenant_id & actor_id; JSONB size check
+  @@index([occurredAt(sort: Desc), id(sort: Asc)], map: "idx_plat_audit_occurred")
+  @@index([targetTenantId, occurredAt(sort: Desc), id(sort: Asc)], map: "idx_plat_audit_tenant_occurred")
+  @@index([actorId, occurredAt(sort: Desc), id(sort: Asc)], map: "idx_plat_audit_actor_occurred")
+  @@map("platform_audit_logs")
+}
+
+model SupportTicket {
+  id                String                @id @default(uuid()) @db.Uuid
+  tenantId          String                @map("tenant_id") @db.Uuid
+  referenceNumber   String                @unique(map: "uq_support_tickets_ref") @map("reference_number") @db.VarChar(40)
+  subject           String                @db.VarChar(200)
+  description       String?               @db.Text
+  category          SupportTicketCategory @default(GENERAL)
+  priority          SupportTicketPriority @default(MEDIUM)
+  status            SupportTicketStatus   @default(OPEN)
+  assignedAdminId   String?               @map("assigned_admin_id") @db.Uuid
+  submittedByUserId String?               @map("submitted_by_user_id") @db.Uuid
+  submittedByName   String?               @map("submitted_by_name") @db.VarChar(200)
+  submittedByEmail  String?               @map("submitted_by_email") @db.VarChar(254)
+  closedAt          DateTime?             @map("closed_at") @db.Timestamptz
+  createdAt         DateTime              @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime              @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant        Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_support_tickets_tenant")
+  assignedAdmin PlatformAdmin?         @relation("SupportTicketAssignee", fields: [assignedAdminId], references: [id], onDelete: Restrict, map: "fk_support_tickets_assignee")
+  // Note (ARCH-06): submittedByUserId validated in school runtime context; zero direct users FK grant required for platform_rpc
+  submittedBy   User?                  @relation("SupportTicketSubmitter", fields: [tenantId, submittedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_support_tickets_submitter")
+  messages      SupportTicketMessage[]
+
+  // Companion SQL (ARCH-06): Dual-policy ENABLE/FORCE RLS (tenant policy OR CURRENT_USER = 'edu_support_rpc_owner')
+  @@unique([tenantId, id], map: "uq_support_tickets_tenant_id")
+  @@index([status, priority, updatedAt(sort: Desc), id(sort: Asc)], map: "idx_support_tickets_queue")
+  @@index([tenantId, updatedAt(sort: Desc), id(sort: Asc)], map: "idx_support_tickets_tenant_upd")
+  @@map("support_tickets")
+}
+
+model SupportTicketMessage {
+  id              String                   @id @default(uuid()) @db.Uuid
+  tenantId        String                   @map("tenant_id") @db.Uuid
+  ticketId        String                   @map("ticket_id") @db.Uuid
+  authorType      SupportMessageAuthorType @map("author_type")
+  authorId        String?                  @map("author_id") @db.Uuid
+  authorName      String?                  @map("author_name") @db.VarChar(200)
+  authorRoleLabel String?                  @map("author_role_label") @db.VarChar(80)
+  body            String                   @db.VarChar(4000)
+  createdAt       DateTime                 @default(now()) @map("created_at") @db.Timestamptz
+
+  ticket SupportTicket @relation(fields: [tenantId, ticketId], references: [tenantId, id], onDelete: Restrict, map: "fk_support_msg_ticket")
+
+  // Companion SQL (ARCH-06): Dual-policy ENABLE/FORCE RLS + Class 1 REVOKE UPDATE, DELETE, TRUNCATE
+  @@unique([tenantId, id], map: "uq_support_msg_tenant_id")
+  @@index([tenantId, ticketId, createdAt(sort: Asc), id(sort: Asc)], map: "idx_support_msg_ticket_created")
+  @@map("support_ticket_messages")
+}
+
+model OutboxEvent {
+  id            String            @id @default(uuid()) @db.Uuid
+  tenantId      String?           @map("tenant_id") @db.Uuid
+  eventType     String            @map("event_type") @db.VarChar(120)
+  aggregateType String            @map("aggregate_type") @db.VarChar(80)
+  aggregateId   String            @map("aggregate_id") @db.Uuid
+  payload       Json              @db.JsonB
+  status        OutboxEventStatus @default(PENDING)
+  attempts      Int               @default(0)
+  nextAttemptAt DateTime          @default(now()) @map("next_attempt_at") @db.Timestamptz
+  processedAt   DateTime?         @map("processed_at") @db.Timestamptz
+  lastError     String?           @map("last_error") @db.Text
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_outbox_events_tenant")
+
+  // Companion SQL (ARCH-04): partial polling index WHERE status IN ('PENDING', 'FAILED');
+  // edu_school_runtime INSERT-only grant; edu_worker_runtime FOR UPDATE SKIP LOCKED claim; zero sensitive PII/secrets in payload
+  @@index([status, nextAttemptAt(sort: Asc)], map: "idx_outbox_status_next_attempt")
+  @@index([tenantId, createdAt(sort: Desc)], map: "idx_outbox_tenant_created")
+  @@map("outbox_events")
+}
+
+// ============================================================================
+// TIER 3 — STRICTLY TENANT-OWNED SCHOOL DATA PLANE (40 MODELS)
+// Every Tier 3 model requires tenant_id NOT NULL, composite tenant FKs, and
+// Companion SQL ENABLE + FORCE ROW LEVEL SECURITY + tenant_isolation_policy.
+// ============================================================================
+
+// --- Domain 2 (School-Owned Identity, Settings, Website & Branding Assets) ---
+
+model SchoolProfile {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @unique(map: "uq_school_profiles_tenant") @map("tenant_id") @db.Uuid
+  schoolName     String   @map("school_name") @db.VarChar(150)
+  schoolType     String   @map("school_type") @db.VarChar(60)
+  description    String?  @db.VarChar(2000)
+  email          String?  @db.VarChar(254)
+  phone          String?  @db.VarChar(30)
+  websiteUrl     String?  @map("website_url") @db.VarChar(2048)
+  address        String?  @db.VarChar(300)
+  city           String?  @db.VarChar(100)
+  country        String?  @db.VarChar(100)
+  logoUrl        String?  @map("logo_url") @db.VarChar(2048)
+  faviconUrl     String?  @map("favicon_url") @db.VarChar(2048)
+  primaryColor   String   @default("#1E40AF") @map("primary_color") @db.Char(7)
+  secondaryColor String?  @map("secondary_color") @db.Char(7)
+  updatedById    String?  @map("updated_by_user_id") @db.Uuid
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_school_profiles_tenant")
+  updatedBy User?  @relation("SchoolProfileUpdatedBy", fields: [tenantId, updatedById], references: [tenantId, id], onDelete: Restrict, map: "fk_school_profiles_updated_by")
+
+  // Companion SQL: ENABLE/FORCE RLS; CHECK (primary_color ~ '^#[0-9A-Fa-f]{6}$')
+  @@unique([tenantId, id], map: "uq_school_profiles_tenant_id")
+  @@map("school_profiles")
+}
+
+model SchoolSetting {
+  id                                    String   @id @default(uuid()) @db.Uuid
+  tenantId                              String   @unique(map: "uq_school_settings_tenant") @map("tenant_id") @db.Uuid
+  language                              String   @default("en") @db.VarChar(20)
+  timezone                              String   @default("UTC") @db.VarChar(64)
+  dateFormat                            String   @default("YYYY-MM-DD") @map("date_format") @db.VarChar(20)
+  timeFormat                            String   @default("24H") @map("time_format") @db.VarChar(10)
+  weekStartDay                          String   @default("MONDAY") @map("week_start_day") @db.VarChar(15)
+  allowPublicStudentRegistration        Boolean  @default(false) @map("allow_public_student_registration")
+  requireAdminApprovalForRegistration   Boolean  @default(true) @map("require_admin_approval_for_registration")
+  allowStudentSelfEnrollment            Boolean  @default(false) @map("allow_student_self_enrollment")
+  allowPreEnrollmentProgramBrowse       Boolean  @default(false) @map("allow_pre_enrollment_program_browse")
+  allowPendingStudentPortalAccess       Boolean  @default(false) @map("allow_pending_student_portal_access")
+  schoolAnnouncementsEnabled            Boolean  @default(true) @map("school_announcements_enabled")
+  emailNotificationsEnabled             Boolean  @default(true) @map("email_notifications_enabled")
+  inAppNotificationsEnabled             Boolean  @default(true) @map("in_app_notifications_enabled")
+  notifyStudentsOfAcademicAnnouncements Boolean  @default(true) @map("notify_students_of_academic_announcements")
+  sessionTimeoutMinutes                 Int      @default(60) @map("session_timeout_minutes")
+  requireStrongerStaffAuth              Boolean  @default(false) @map("require_stronger_staff_auth")
+  showAcademicCalendarToStudents        Boolean  @default(true) @map("show_academic_calendar_to_students")
+  defaultAcademicYearId                 String?  @map("default_academic_year_id") @db.Uuid
+  defaultTermId                         String?  @map("default_term_id") @db.Uuid
+  updatedById                           String?  @map("updated_by_user_id") @db.Uuid
+  updatedAt                             DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant              Tenant        @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_school_settings_tenant")
+  // Independent parent FK + compound child FK closing PostgreSQL MATCH SIMPLE gap
+  defaultAcademicYear AcademicYear? @relation(fields: [tenantId, defaultAcademicYearId], references: [tenantId, id], onDelete: Restrict, map: "fk_school_settings_def_year")
+  defaultTerm         AcademicTerm? @relation(fields: [tenantId, defaultAcademicYearId, defaultTermId], references: [tenantId, academicYearId, id], onDelete: Restrict, map: "fk_school_settings_def_term")
+  updatedBy           User?         @relation("SchoolSettingsUpdatedBy", fields: [tenantId, updatedById], references: [tenantId, id], onDelete: Restrict, map: "fk_school_settings_updated_by")
+
+  // Companion SQL: ENABLE/FORCE RLS;
+  // CHECK (default_term_id IS NULL OR default_academic_year_id IS NOT NULL);
+  // CHECK (session_timeout_minutes BETWEEN 15 AND 480)
+  @@unique([tenantId, id], map: "uq_school_settings_tenant_id")
+  @@map("school_settings")
+}
+
+model SchoolWebsite {
+  id                String                   @id @default(uuid()) @db.Uuid
+  tenantId          String                   @unique(map: "uq_school_websites_tenant") @map("tenant_id") @db.Uuid
+  publicationStatus WebsitePublicationStatus @default(UNPUBLISHED) @map("publication_status")
+  draftContent      Json                     @map("draft_content") @db.JsonB
+  publishedContent  Json?                    @map("published_content") @db.JsonB
+  publishedAt       DateTime?                @map("published_at") @db.Timestamptz
+  publishedByUserId String?                  @map("published_by_user_id") @db.Uuid
+  updatedByUserId   String?                  @map("updated_by_user_id") @db.Uuid
+  updatedAt         DateTime                 @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant      Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_school_websites_tenant")
+  publishedBy User?  @relation("SchoolWebsitePublishedBy", fields: [tenantId, publishedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_school_websites_pub_by")
+  updatedBy   User?  @relation("SchoolWebsiteUpdatedBy", fields: [tenantId, updatedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_school_websites_upd_by")
+
+  // Companion SQL: ENABLE/FORCE RLS
+  @@unique([tenantId, id], map: "uq_school_websites_tenant_id")
+  @@map("school_websites")
+}
+
+model SchoolMediaAsset {
+  id               String               @id @default(uuid()) @db.Uuid
+  tenantId         String               @map("tenant_id") @db.Uuid
+  assetKind        SchoolMediaAssetKind @map("asset_kind")
+  originalFileName String               @map("original_file_name") @db.VarChar(255)
+  mimeType         String               @map("mime_type") @db.VarChar(60)
+  fileSizeBytes    Int                  @map("file_size_bytes")
+  storageBucket    String               @map("storage_bucket") @db.VarChar(120)
+  storageObjectKey String               @map("storage_object_key") @db.VarChar(512)
+  publicUrl        String               @map("public_url") @db.VarChar(2048)
+  checksumSha256   String               @map("checksum_sha256") @db.Char(64)
+  uploadedByUserId String               @map("uploaded_by_user_id") @db.Uuid
+  isActive         Boolean              @default(true) @map("is_active")
+  deactivatedAt    DateTime?            @map("deactivated_at") @db.Timestamptz
+  createdAt        DateTime             @default(now()) @map("created_at") @db.Timestamptz
+
+  tenant     Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_school_media_tenant")
+  uploadedBy User   @relation("SchoolMediaUploadedBy", fields: [tenantId, uploadedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_school_media_uploaded_by")
+
+  // Companion SQL (ARCH-03): ENABLE/FORCE RLS;
+  // CHECK (mime_type IN ('image/png','image/jpeg','image/webp','image/x-icon','image/vnd.microsoft.icon') AND file_size_bytes > 0 AND file_size_bytes <= 2097152)
+  @@unique([tenantId, id], map: "uq_school_media_tenant_id")
+  @@unique([tenantId, storageObjectKey], map: "uq_school_media_tenant_key")
+  @@index([tenantId, assetKind, isActive, createdAt(sort: Desc)], map: "idx_school_media_tenant_kind")
+  @@map("school_media_assets")
+}
+
+// --- Domains 3, 4 & 5 (Users, Auth Sessions, Password Reset, Staff & Students) ---
+
+model User {
+  id              String            @id @default(uuid()) @db.Uuid
+  tenantId        String            @map("tenant_id") @db.Uuid
+  email           String            @db.VarChar(254)
+  emailNormalized String            @map("email_normalized") @db.VarChar(254)
+  firstName       String            @map("first_name") @db.VarChar(100)
+  lastName        String            @map("last_name") @db.VarChar(100)
+  accountStatus   UserAccountStatus @default(PENDING_ACTIVATION) @map("account_status")
+  isPrimaryAdmin  Boolean           @default(false) @map("is_primary_admin")
+  phone           String?           @db.VarChar(25)
+  department      String?           @db.VarChar(100)
+  lastLoginAt     DateTime?         @map("last_login_at") @db.Timestamptz
+  activatedAt     DateTime?         @map("activated_at") @db.Timestamptz
+  statusReason    String?           @map("status_reason") @db.VarChar(500)
+  statusChangedAt DateTime?         @map("status_changed_at") @db.Timestamptz
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime          @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant                       Tenant                      @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_users_tenant")
+  credential                   UserCredential?
+  roles                        UserRole[]                  @relation("UserOwnedRoles")
+  grantedRoles                 UserRole[]                  @relation("UserGrantedRoles")
+  permissions                  UserPermission[]            @relation("UserOwnedPerms")
+  grantedPermissions           UserPermission[]            @relation("UserGrantedPerms")
+  sentStaffInvitations         StaffInvitation[]           @relation("StaffInviteSentBy")
+  acceptedStaffInvitations     StaffInvitation[]           @relation("StaffInviteAcceptedBy")
+  acceptedPrimaryAdminInvites  PrimaryAdminInvitation[]    @relation("PrimaryAdminAcceptedBy")
+  authSessions                 SchoolAuthSession[]
+  passwordResetTokens          SchoolPasswordResetToken[]
+  teacherProfile               TeacherProfile?
+  studentProfile               Student?                    @relation("StudentUser")
+  approvedStudents             Student[]                   @relation("StudentApprovedBy")
+  rejectedStudents             Student[]                   @relation("StudentRejectedBy")
+  updatedSchoolProfiles        SchoolProfile[]             @relation("SchoolProfileUpdatedBy")
+  updatedSchoolSettings        SchoolSetting[]             @relation("SchoolSettingsUpdatedBy")
+  publishedWebsites            SchoolWebsite[]             @relation("SchoolWebsitePublishedBy")
+  updatedWebsites              SchoolWebsite[]             @relation("SchoolWebsiteUpdatedBy")
+  uploadedMediaAssets          SchoolMediaAsset[]          @relation("SchoolMediaUploadedBy")
+  submittedSupportTickets      SupportTicket[]             @relation("SupportTicketSubmitter")
+  assignedInstructors          OfferingInstructor[]        @relation("InstructorAssignedBy")
+  unassignedInstructors        OfferingInstructor[]        @relation("InstructorUnassignedBy")
+  sectionTransfersPerformed    EnrollmentSectionTransfer[] @relation("EnrollmentTransferredBy")
+  requestedProgramChanges      ProgramChangeRequest[]      @relation("ProgramChangeRequestedBy")
+  decidedProgramChanges        ProgramChangeRequest[]      @relation("ProgramChangeDecidedBy")
+  attendanceRevisions          AttendanceRevision[]        @relation("AttendanceRevChangedBy")
+  createdFeeAssignments        FeeAssignment[]             @relation("FeeCreatedBy")
+  createdPayments              Payment[]                   @relation("PaymentCreatedBy")
+  reviewedPaymentVerifications PaymentVerification[]       @relation("VerificationReviewedBy")
+  uploadedPaymentReceipts      PaymentReceipt[]            @relation("ReceiptUploadedBy")
+  idempotencyRecords           IdempotencyRecord[]
+
+  // Companion SQL: ENABLE/FORCE RLS; PARTIAL UNIQUE (tenant_id) WHERE is_primary_admin = true
+  @@unique([tenantId, id], map: "uq_users_tenant_id")
+  @@unique([tenantId, emailNormalized], map: "uq_users_tenant_email_norm")
+  @@index([tenantId, accountStatus, lastName(sort: Asc), id(sort: Asc)], map: "idx_users_tenant_status_name")
+  @@map("users")
+}
+
+model UserCredential {
+  userId            String    @id @map("user_id") @db.Uuid
+  tenantId          String    @map("tenant_id") @db.Uuid
+  passwordHash      String    @map("password_hash") @db.Text
+  passwordUpdatedAt DateTime  @default(now()) @map("password_updated_at") @db.Timestamptz
+  failedAttempts    Int       @default(0) @map("failed_attempts")
+  lockedUntil       DateTime? @map("locked_until") @db.Timestamptz
+
+  user User @relation(fields: [tenantId, userId], references: [tenantId, id], onDelete: Cascade, map: "fk_user_cred_user")
+
+  // Companion SQL: ENABLE/FORCE RLS
+  @@unique([tenantId, userId], map: "uq_user_cred_tenant_user")
+  @@map("user_credentials")
+}
+
+model UserRole {
+  id              String        @id @default(uuid()) @db.Uuid
+  tenantId        String        @map("tenant_id") @db.Uuid
+  userId          String        @map("user_id") @db.Uuid
+  roleKey         SchoolRoleKey @map("role_key")
+  grantedByUserId String?       @map("granted_by_user_id") @db.Uuid
+  grantedAt       DateTime      @default(now()) @map("granted_at") @db.Timestamptz
+
+  user      User  @relation("UserOwnedRoles", fields: [tenantId, userId], references: [tenantId, id], onDelete: Restrict, map: "fk_user_roles_user")
+  grantedBy User? @relation("UserGrantedRoles", fields: [tenantId, grantedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_user_roles_granted_by")
+
+  // Companion SQL: ENABLE/FORCE RLS
+  @@unique([tenantId, id], map: "uq_user_roles_tenant_id")
+  @@unique([tenantId, userId, roleKey], map: "uq_user_roles_tenant_user_role")
+  @@index([tenantId, roleKey, userId], map: "idx_user_roles_tenant_role_user")
+  @@map("user_roles")
+}
+
+model UserPermission {
+  id              String   @id @default(uuid()) @db.Uuid
+  tenantId        String   @map("tenant_id") @db.Uuid
+  userId          String   @map("user_id") @db.Uuid
+  permissionKey   String   @map("permission_key") @db.VarChar(100)
+  grantedByUserId String?  @map("granted_by_user_id") @db.Uuid
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  user      User  @relation("UserOwnedPerms", fields: [tenantId, userId], references: [tenantId, id], onDelete: Restrict, map: "fk_user_perms_user")
+  grantedBy User? @relation("UserGrantedPerms", fields: [tenantId, grantedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_user_perms_granted_by")
+
+  // Companion SQL: ENABLE/FORCE RLS
+  @@unique([tenantId, id], map: "uq_user_perms_tenant_id")
+  @@unique([tenantId, userId, permissionKey], map: "uq_user_perms_tenant_user_perm")
+  @@map("user_permissions")
+}
+
+model StaffInvitation {
+  id               String           @id @default(uuid()) @db.Uuid
+  tenantId         String           @map("tenant_id") @db.Uuid
+  email            String           @db.VarChar(254)
+  emailNormalized  String           @map("email_normalized") @db.VarChar(254)
+  firstName        String           @map("first_name") @db.VarChar(100)
+  lastName         String           @map("last_name") @db.VarChar(100)
+  phone            String?          @db.VarChar(25)
+  targetRole       SchoolRoleKey    @map("target_role")
+  tokenHash        String           @unique(map: "uq_staff_invite_token_hash") @map("token_hash") @db.Char(64)
+  status           InvitationStatus @default(PENDING)
+  expiresAt        DateTime         @map("expires_at") @db.Timestamptz
+  sentAt           DateTime?        @map("sent_at") @db.Timestamptz
+  invitedByUserId  String           @map("invited_by_user_id") @db.Uuid
+  acceptedAt       DateTime?        @map("accepted_at") @db.Timestamptz
+  acceptedByUserId String?          @map("accepted_by_user_id") @db.Uuid
+  revokedAt        DateTime?        @map("revoked_at") @db.Timestamptz
+  revokeReason     String?          @map("revoke_reason") @db.VarChar(500)
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant         Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_staff_invite_tenant")
+  invitedByUser  User   @relation("StaffInviteSentBy", fields: [tenantId, invitedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_staff_invite_invited_by")
+  acceptedByUser User?  @relation("StaffInviteAcceptedBy", fields: [tenantId, acceptedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_staff_invite_accepted_by")
+
+  // Companion SQL: ENABLE/FORCE RLS;
+  // CHECK (target_role IN ('SCHOOL_ADMIN','TEACHER','SCHOOL_ACCOUNTANT'));
+  // CHECK ((status = 'ACCEPTED' AND accepted_by_user_id IS NOT NULL) OR (status <> 'ACCEPTED' AND accepted_by_user_id IS NULL));
+  // PARTIAL UNIQUE (tenant_id, email_normalized) WHERE status = 'PENDING' (many-to-one historical invitations per acceptedByUserId)
+  @@unique([tenantId, id], map: "uq_staff_invite_tenant_id")
+  @@index([tenantId, acceptedByUserId], map: "idx_staff_invite_tenant_accepted")
+  @@index([tenantId, status, createdAt(sort: Desc), id(sort: Asc)], map: "idx_staff_invite_tenant_status")
+  @@map("staff_invitations")
+}
+
+model SchoolAuthSession {
+  id           String    @id @default(uuid()) @db.Uuid
+  tenantId     String    @map("tenant_id") @db.Uuid
+  userId       String    @map("user_id") @db.Uuid
+  tokenHash    String    @unique(map: "uq_school_auth_sessions_token_hash") @map("token_hash") @db.Char(64)
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+  lastSeenAt   DateTime? @map("last_seen_at") @db.Timestamptz
+  revokeReason String?   @map("revoke_reason") @db.VarChar(120)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [tenantId, userId], references: [tenantId, id], onDelete: Cascade, map: "fk_school_auth_sessions_user")
+
+  // Companion SQL (ARCH-01): ENABLE/FORCE RLS (lookup only after ARCH-05 domain verification)
+  @@unique([tenantId, id], map: "uq_school_auth_sessions_tenant_id")
+  @@index([tenantId, userId, revokedAt, expiresAt], map: "idx_school_auth_sessions_active")
+  @@map("school_auth_sessions")
+}
+
+model SchoolPasswordResetToken {
+  id           String    @id @default(uuid()) @db.Uuid
+  tenantId     String    @map("tenant_id") @db.Uuid
+  userId       String    @map("user_id") @db.Uuid
+  tokenHash    String    @unique(map: "uq_school_pw_reset_token_hash") @map("token_hash") @db.Char(64)
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz
+  consumedAt   DateTime? @map("consumed_at") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+  revokeReason String?   @map("revoke_reason") @db.VarChar(120)
+  requestedIp  String?   @map("requested_ip") @db.Inet
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [tenantId, userId], references: [tenantId, id], onDelete: Cascade, map: "fk_school_pw_reset_user")
+
+  // Companion SQL: ENABLE/FORCE RLS;
+  // CHECK (expires_at > created_at);
+  // CHECK (consumed_at IS NULL OR consumed_at >= created_at);
+  // PARTIAL ACTIVE INDEX (tenant_id, user_id, expires_at) WHERE consumed_at IS NULL AND revoked_at IS NULL;
+  // Reset policy (E1-E3): 30-min approved TTL, ACTIVE school users (SCHOOL_ADMIN, SCHOOL_ACCOUNTANT, TEACHER, STUDENT);
+  // token issuance revokes sibling unconsumed reset tokens only (not active sessions); successful reset completion
+  // consumes token and revokes existing school_auth_sessions + sibling reset tokens; zero raw tokens in outbox_events;
+  // identical non-enumerating status/body + timing-difference mitigation; configurable school cooldown/rate-limit parameters (runtime deferred)
+  @@unique([tenantId, id], map: "uq_school_pw_reset_tenant_id")
+  @@index([tenantId, userId, expiresAt], map: "idx_school_pw_reset_user_exp")
+  @@map("school_password_reset_tokens")
+}
+
+model TeacherProfile {
+  id             String   @id @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  employeeCode   String?  @map("employee_code") @db.VarChar(40)
+  specialization String?  @db.VarChar(150)
+  qualification  String?  @db.VarChar(150)
+  bio            String?  @db.VarChar(1000)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  user                    User                      @relation(fields: [tenantId, id], references: [tenantId, id], onDelete: Restrict, map: "fk_teacher_profiles_user")
+  offeringAssignments     OfferingInstructor[]
+  createdCoursework       CourseworkAssignment[]    @relation("CourseworkCreatedBy")
+  updatedCoursework       CourseworkAssignment[]    @relation("CourseworkUpdatedBy")
+  gradedSubmissions       AssignmentSubmission[]    @relation("SubmissionGradedBy")
+  createdAssessments      Assessment[]              @relation("AssessmentCreatedBy")
+  updatedAssessments      Assessment[]              @relation("AssessmentUpdatedBy")
+  publishedResults        Assessment[]              @relation("AssessmentResultsPubBy")
+  recordedResults         AssessmentResult[]        @relation("AssessmentResultRecordedBy")
+  gradeRevisions          AssessmentGradeRevision[] @relation("GradeRevisionChangedBy")
+  createdAttendanceSheets AttendanceSession[]       @relation("AttendanceCreatedBy")
+  updatedAttendanceSheets AttendanceSession[]       @relation("AttendanceUpdatedBy")
+  createdAnnouncements    CourseAnnouncement[]      @relation("AnnouncementCreatedBy")
+  publishedAnnouncements  CourseAnnouncement[]      @relation("AnnouncementPublishedBy")
+  archivedAnnouncements   CourseAnnouncement[]      @relation("AnnouncementArchivedBy")
+  updatedAnnouncements    CourseAnnouncement[]      @relation("AnnouncementUpdatedBy")
+  announcementRevisions   AnnouncementRevision[]    @relation("AnnouncementRevEditedBy")
+
+  // Companion SQL: ENABLE/FORCE RLS; PARTIAL UNIQUE (tenant_id, employee_code) WHERE employee_code IS NOT NULL
+  @@unique([tenantId, id], map: "uq_teacher_profiles_tenant_id")
+  @@map("teacher_profiles")
+}
+
+model Student {
+  id                       String                    @id @db.Uuid
+  tenantId                 String                    @map("tenant_id") @db.Uuid
+  registrationSource       StudentRegistrationSource @map("registration_source")
+  studentCode              String?                   @map("student_code") @db.VarChar(40)
+  dateOfBirth              DateTime?                 @map("date_of_birth") @db.Date
+  gender                   String?                   @db.VarChar(40)
+  address                  String?                   @db.VarChar(300)
+  emergencyContactName     String?                   @map("emergency_contact_name") @db.VarChar(100)
+  emergencyContactRelation String?                   @map("emergency_contact_relation") @db.VarChar(60)
+  emergencyContactPhone    String?                   @map("emergency_contact_phone") @db.VarChar(25)
+  adminNotes               String?                   @map("admin_notes") @db.VarChar(1000)
+  approvedByUserId         String?                   @map("approved_by_user_id") @db.Uuid
+  approvedAt               DateTime?                 @map("approved_at") @db.Timestamptz
+  rejectedByUserId         String?                   @map("rejected_by_user_id") @db.Uuid
+  rejectedAt               DateTime?                 @map("rejected_at") @db.Timestamptz
+  rejectionReason          String?                   @map("rejection_reason") @db.VarChar(500)
+  suspendedReason          String?                   @map("suspended_reason") @db.VarChar(500)
+  createdAt                DateTime                  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                DateTime                  @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Decision: student registration decisions stay inline on Student (no separate StudentRegistrationDecision table)
+  user                  User                      @relation("StudentUser", fields: [tenantId, id], references: [tenantId, id], onDelete: Restrict, map: "fk_students_user")
+  approvedByUser        User?                     @relation("StudentApprovedBy", fields: [tenantId, approvedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_students_approved_by")
+  rejectedByUser        User?                     @relation("StudentRejectedBy", fields: [tenantId, rejectedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_students_rejected_by")
+  enrollments           StudentEnrollment[]
+  programChangeRequests ProgramChangeRequest[]
+  submissions           AssignmentSubmission[]
+  assessmentResults     AssessmentResult[]
+  gradeRevisions        AssessmentGradeRevision[]
+  attendanceRecords     AttendanceRecord[]
+  attendanceRevisions   AttendanceRevision[]
+  feeAssignments        FeeAssignment[]
+  payments              Payment[]
+
+  // Companion SQL: ENABLE/FORCE RLS; PARTIAL UNIQUE (tenant_id, student_code) WHERE student_code IS NOT NULL
+  // Projection rules: admin_notes, approved/rejected/suspended audit fields omitted from Student & Cashier DTOs
+  @@unique([tenantId, id], map: "uq_students_tenant_id")
+  @@map("students")
+}
+
+// --- Domains 6 & 7 (Academic Structure, Programs & Reusable Courses) ---
+
+model AcademicYear {
+  id          String                 @id @default(uuid()) @db.Uuid
+  tenantId    String                 @map("tenant_id") @db.Uuid
+  name        String                 @db.VarChar(100)
+  code        String?                @db.VarChar(30)
+  description String?                @db.VarChar(500)
+  startDate   DateTime               @map("start_date") @db.Date
+  endDate     DateTime               @map("end_date") @db.Date
+  status      AcademicCalendarStatus @default(PLANNED)
+  activatedAt DateTime?              @map("activated_at") @db.Timestamptz
+  completedAt DateTime?              @map("completed_at") @db.Timestamptz
+  archivedAt  DateTime?              @map("archived_at") @db.Timestamptz
+  createdAt   DateTime               @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime               @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant                Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_academic_years_tenant")
+  terms                 AcademicTerm[]
+  defaultForSettings    SchoolSetting[]
+  courseOfferings       CourseOffering[]
+  studentEnrollments    StudentEnrollment[]
+  programChangeRequests ProgramChangeRequest[]
+  feeAssignments        FeeAssignment[]
+
+  // Companion SQL (PROD-03): ENABLE/FORCE RLS; CHECK (start_date < end_date);
+  // CREATE UNIQUE INDEX uq_academic_year_single_active ON academic_years (tenant_id) WHERE status = 'ACTIVE'
+  @@unique([tenantId, id], map: "uq_academic_years_tenant_id")
+  @@unique([tenantId, name], map: "uq_academic_years_tenant_name")
+  @@index([tenantId, startDate(sort: Desc), id(sort: Asc)], map: "idx_academic_years_tenant_start")
+  @@map("academic_years")
+}
+
+model AcademicTerm {
+  id             String                 @id @default(uuid()) @db.Uuid
+  tenantId       String                 @map("tenant_id") @db.Uuid
+  academicYearId String                 @map("academic_year_id") @db.Uuid
+  name           String                 @db.VarChar(100)
+  code           String?                @db.VarChar(30)
+  description    String?                @db.VarChar(500)
+  startDate      DateTime               @map("start_date") @db.Date
+  endDate        DateTime               @map("end_date") @db.Date
+  displayOrder   Int                    @default(1) @map("display_order")
+  status         AcademicCalendarStatus @default(PLANNED)
+  createdAt      DateTime               @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime               @updatedAt @map("updated_at") @db.Timestamptz
+
+  academicYear       AcademicYear        @relation(fields: [tenantId, academicYearId], references: [tenantId, id], onDelete: Restrict, map: "fk_academic_terms_year")
+  defaultForSettings SchoolSetting[]
+  courseOfferings    CourseOffering[]
+  studentEnrollments StudentEnrollment[]
+
+  // Companion SQL: ENABLE/FORCE RLS; EXTENSION btree_gist; CHECK (start_date < end_date);
+  // EXCLUDE USING gist (tenant_id WITH =, academic_year_id WITH =, daterange(start_date, end_date, '[]') WITH &&)
+  @@unique([tenantId, id], map: "uq_academic_terms_tenant_id")
+  @@unique([tenantId, academicYearId, id], map: "uq_academic_terms_tenant_year_id")
+  @@unique([tenantId, academicYearId, name], map: "uq_academic_terms_tenant_year_name")
+  @@index([tenantId, academicYearId, startDate(sort: Asc), id(sort: Asc)], map: "idx_academic_terms_year_start")
+  @@map("academic_terms")
+}
+
+model AcademicClass {
+  id           String             @id @default(uuid()) @db.Uuid
+  tenantId     String             @map("tenant_id") @db.Uuid
+  name         String             @db.VarChar(100)
+  code         String?            @db.VarChar(30)
+  description  String?            @db.VarChar(500)
+  displayOrder Int                @default(1) @map("display_order")
+  status       AcademicUnitStatus @default(ACTIVE)
+  createdAt    DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime           @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant             Tenant              @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_academic_classes_tenant")
+  sections           AcademicSection[]
+  programs           Program[]
+  studentEnrollments StudentEnrollment[]
+
+  // Companion SQL: ENABLE/FORCE RLS
+  @@unique([tenantId, id], map: "uq_academic_classes_tenant_id")
+  @@unique([tenantId, name], map: "uq_academic_classes_tenant_name")
+  @@index([tenantId, displayOrder(sort: Asc), id(sort: Asc)], map: "idx_academic_classes_order")
+  @@map("academic_classes")
+}
+
+model AcademicSection {
+  id              String             @id @default(uuid()) @db.Uuid
+  tenantId        String             @map("tenant_id") @db.Uuid
+  academicClassId String             @map("academic_class_id") @db.Uuid
+  name            String             @db.VarChar(80)
+  code            String?            @db.VarChar(30)
+  capacity        Int?
+  description     String?            @db.VarChar(500)
+  status          AcademicUnitStatus @default(ACTIVE)
+  createdAt       DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime           @updatedAt @map("updated_at") @db.Timestamptz
+
+  academicClass         AcademicClass               @relation(fields: [tenantId, academicClassId], references: [tenantId, id], onDelete: Restrict, map: "fk_academic_sections_class")
+  courseOfferings       CourseOffering[]
+  studentEnrollments    StudentEnrollment[]
+  transfersFromSection  EnrollmentSectionTransfer[] @relation("TransferFromSection")
+  transfersToSection    EnrollmentSectionTransfer[] @relation("TransferToSection")
+  programChangeRequests ProgramChangeRequest[]
+
+  // Companion SQL (PROD-06): ENABLE/FORCE RLS; CHECK (capacity IS NULL OR (capacity >= 1 AND capacity <= 1000))
+  @@unique([tenantId, id], map: "uq_academic_sections_tenant_id")
+  @@unique([tenantId, academicClassId, id], map: "uq_academic_sections_class_id")
+  @@unique([tenantId, academicClassId, name], map: "uq_academic_sections_class_name")
+  @@map("academic_sections")
+}
+
+model Program {
+  id              String                  @id @default(uuid()) @db.Uuid
+  tenantId        String                  @map("tenant_id") @db.Uuid
+  name            String                  @db.VarChar(120)
+  code            String?                 @db.VarChar(30)
+  programType     ProgramType             @map("program_type")
+  academicClassId String?                 @map("academic_class_id") @db.Uuid
+  description     String?                 @db.VarChar(1000)
+  status          OfferingLifecycleStatus @default(ACTIVE)
+  createdAt       DateTime                @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime                @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant               Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_programs_tenant")
+  academicClass        AcademicClass?         @relation(fields: [tenantId, academicClassId], references: [tenantId, id], onDelete: Restrict, map: "fk_programs_class")
+  programCourses       ProgramCourse[]
+  studentEnrollments   StudentEnrollment[]
+  targetProgramChanges ProgramChangeRequest[]
+  feeAssignments       FeeAssignment[]
+
+  // Companion SQL: ENABLE/FORCE RLS;
+  // CHECK ((program_type = 'GRADE_BASED' AND academic_class_id IS NOT NULL) OR (program_type = 'SKILL_BASED' AND academic_class_id IS NULL))
+  @@unique([tenantId, id], map: "uq_programs_tenant_id")
+  @@unique([tenantId, name], map: "uq_programs_tenant_name")
+  @@index([tenantId, status, programType, name(sort: Asc), id(sort: Asc)], map: "idx_programs_filter_sort")
+  @@map("programs")
+}
+
+model Course {
+  id              String                  @id @default(uuid()) @db.Uuid
+  tenantId        String                  @map("tenant_id") @db.Uuid
+  title           String                  @db.VarChar(150)
+  code            String?                 @db.VarChar(30)
+  description     String?                 @db.VarChar(1000)
+  creditHours     Decimal?                @map("credit_hours") @db.Decimal(6, 2)
+  allowStandalone Boolean                 @default(false) @map("allow_standalone")
+  status          OfferingLifecycleStatus @default(ACTIVE)
+  createdAt       DateTime                @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime                @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant             Tenant              @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_courses_tenant")
+  programCourses     ProgramCourse[]
+  courseOfferings    CourseOffering[]
+  studentEnrollments StudentEnrollment[]
+  feeAssignments     FeeAssignment[]
+
+  // Companion SQL: ENABLE/FORCE RLS; PARTIAL UNIQUE (tenant_id, code) WHERE code IS NOT NULL;
+  // CHECK (credit_hours IS NULL OR (credit_hours >= 0.5 AND credit_hours <= 1000.0))
+  @@unique([tenantId, id], map: "uq_courses_tenant_id")
+  @@index([tenantId, status, allowStandalone, title(sort: Asc), id(sort: Asc)], map: "idx_courses_filter_sort")
+  @@map("courses")
+}
+
+model ProgramCourse {
+  id           String   @id @default(uuid()) @db.Uuid
+  tenantId     String   @map("tenant_id") @db.Uuid
+  programId    String   @map("program_id") @db.Uuid
+  courseId     String   @map("course_id") @db.Uuid
+  isRequired   Boolean  @default(true) @map("is_required")
+  displayOrder Int      @default(1) @map("display_order")
+  notes        String?  @db.VarChar(500)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  program         Program          @relation(fields: [tenantId, programId], references: [tenantId, id], onDelete: Restrict, map: "fk_program_courses_program")
+  course          Course           @relation(fields: [tenantId, courseId], references: [tenantId, id], onDelete: Restrict, map: "fk_program_courses_course")
+  courseOfferings CourseOffering[]
+
+  // Companion SQL: ENABLE/FORCE RLS
+  @@unique([tenantId, id], map: "uq_program_courses_tenant_id")
+  @@unique([tenantId, programId, courseId], map: "uq_program_courses_prog_course")
+  @@unique([tenantId, programId, courseId, id], map: "uq_program_courses_prog_course_id")
+  @@map("program_courses")
+}
+
+// --- Domain 8 (Canonical CourseOffering & OfferingInstructor Membership) ---
+
+model CourseOffering {
+  id              String                  @id @default(uuid()) @db.Uuid
+  tenantId        String                  @map("tenant_id") @db.Uuid
+  scope           CourseOfferingScope
+  programId       String?                 @map("program_id") @db.Uuid
+  programCourseId String?                 @map("program_course_id") @db.Uuid
+  courseId        String                  @map("course_id") @db.Uuid
+  sectionId       String?                 @map("section_id") @db.Uuid
+  academicYearId  String?                 @map("academic_year_id") @db.Uuid
+  termId          String?                 @map("term_id") @db.Uuid
+  cohortLabel     String?                 @map("cohort_label") @db.VarChar(80)
+  status          OfferingLifecycleStatus @default(ACTIVE)
+  createdAt       DateTime                @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime                @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant                Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_course_offerings_tenant")
+  course                Course                 @relation(fields: [tenantId, courseId], references: [tenantId, id], onDelete: Restrict, map: "fk_course_offerings_course")
+  // All-or-none (program_id, program_course_id) governed by companion SQL CHECK on scope
+  programCourse         ProgramCourse?         @relation(fields: [tenantId, programId, courseId, programCourseId], references: [tenantId, programId, courseId, id], onDelete: Restrict, map: "fk_course_offerings_prog_course")
+  section               AcademicSection?       @relation(fields: [tenantId, sectionId], references: [tenantId, id], onDelete: Restrict, map: "fk_course_offerings_section")
+  // Independent parent FK + compound child FK closing MATCH SIMPLE gap (Decision F preserves nullable year/term)
+  academicYear          AcademicYear?          @relation(fields: [tenantId, academicYearId], references: [tenantId, id], onDelete: Restrict, map: "fk_course_offerings_year")
+  term                  AcademicTerm?          @relation(fields: [tenantId, academicYearId, termId], references: [tenantId, academicYearId, id], onDelete: Restrict, map: "fk_course_offerings_term")
+  instructors           OfferingInstructor[]
+  courseworkAssignments CourseworkAssignment[]
+  assessments           Assessment[]
+  attendanceSessions    AttendanceSession[]
+  courseAnnouncements   CourseAnnouncement[]
+
+  // Companion SQL (Decision A, Decision F, PROD-07): ENABLE/FORCE RLS;
+  // CHECK (term_id IS NULL OR academic_year_id IS NOT NULL);
+  // CHECK ((scope = 'PROGRAM_COURSE' AND program_id IS NOT NULL AND program_course_id IS NOT NULL) OR (scope = 'STANDALONE_COURSE' AND program_id IS NULL AND program_course_id IS NULL AND section_id IS NULL));
+  // Partial unique restricted to concrete sectioned PROGRAM_COURSE (allowing parallel cohorts cleanly)
+  @@unique([tenantId, id], map: "uq_course_offerings_tenant_id")
+  @@index([tenantId, status, academicYearId, termId, id(sort: Asc)], map: "idx_offerings_status_period")
+  @@index([tenantId, courseId, status], map: "idx_offerings_course_status")
+  @@map("course_offerings")
+}
+
+model OfferingInstructor {
+  id                  String             @id @default(uuid()) @db.Uuid
+  tenantId            String             @map("tenant_id") @db.Uuid
+  offeringId          String             @map("offering_id") @db.Uuid
+  teacherId           String             @map("teacher_id") @db.Uuid
+  isPrimaryInstructor Boolean            @default(false) @map("is_primary_instructor")
+  status              AcademicUnitStatus @default(ACTIVE)
+  assignedAt          DateTime           @default(now()) @map("assigned_at") @db.Timestamptz
+  assignedByUserId    String?            @map("assigned_by_user_id") @db.Uuid
+  unassignedAt        DateTime?          @map("unassigned_at") @db.Timestamptz
+  unassignedByUserId  String?            @map("unassigned_by_user_id") @db.Uuid
+  createdAt           DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt           DateTime           @updatedAt @map("updated_at") @db.Timestamptz
+
+  offering         CourseOffering @relation(fields: [tenantId, offeringId], references: [tenantId, id], onDelete: Restrict, map: "fk_offering_inst_offering")
+  teacher          TeacherProfile @relation(fields: [tenantId, teacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_offering_inst_teacher")
+  assignedByUser   User?          @relation("InstructorAssignedBy", fields: [tenantId, assignedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_offering_inst_assigned_by")
+  unassignedByUser User?          @relation("InstructorUnassignedBy", fields: [tenantId, unassignedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_offering_inst_unassigned_by")
+
+  // Companion SQL: ENABLE/FORCE RLS; PARTIAL UNIQUE (tenant_id, offering_id, teacher_id) WHERE status = 'ACTIVE'
+  @@unique([tenantId, id], map: "uq_offering_inst_tenant_id")
+  @@index([tenantId, teacherId, status, offeringId], map: "idx_offering_inst_teacher_active")
+  @@map("offering_instructors")
+}
+
+// --- Domain 9 (Enrollments, Section Transfers & Program Change Requests) ---
+
+model StudentEnrollment {
+  id                   String                    @id @default(uuid()) @db.Uuid
+  tenantId             String                    @map("tenant_id") @db.Uuid
+  studentId            String                    @map("student_id") @db.Uuid
+  enrollmentType       EnrollmentType            @map("enrollment_type")
+  status               EnrollmentLifecycleStatus @default(PENDING)
+  programId            String?                   @map("program_id") @db.Uuid
+  courseId             String?                   @map("course_id") @db.Uuid
+  academicYearId       String?                   @map("academic_year_id") @db.Uuid
+  termId               String?                   @map("term_id") @db.Uuid
+  academicClassId      String?                   @map("academic_class_id") @db.Uuid
+  sectionId            String?                   @map("section_id") @db.Uuid
+  replacesEnrollmentId String?                   @map("replaces_enrollment_id") @db.Uuid
+  enrolledAt           DateTime                  @default(now()) @map("enrolled_at") @db.Timestamptz
+  completedAt          DateTime?                 @map("completed_at") @db.Timestamptz
+  withdrawnAt          DateTime?                 @map("withdrawn_at") @db.Timestamptz
+  notes                String?                   @db.VarChar(500)
+  statusReason         String?                   @map("status_reason") @db.VarChar(500)
+  createdAt            DateTime                  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime                  @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant                   Tenant                      @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_enrollments_tenant")
+  student                  Student                     @relation(fields: [tenantId, studentId], references: [tenantId, id], onDelete: Restrict, map: "fk_enrollments_student")
+  program                  Program?                    @relation(fields: [tenantId, programId], references: [tenantId, id], onDelete: Restrict, map: "fk_enrollments_program")
+  course                   Course?                     @relation(fields: [tenantId, courseId], references: [tenantId, id], onDelete: Restrict, map: "fk_enrollments_course")
+  // Independent parent FKs + compound child FKs closing MATCH SIMPLE gaps (Decision F preserves optional year/term)
+  academicYear             AcademicYear?               @relation(fields: [tenantId, academicYearId], references: [tenantId, id], onDelete: Restrict, map: "fk_enrollments_year")
+  term                     AcademicTerm?               @relation(fields: [tenantId, academicYearId, termId], references: [tenantId, academicYearId, id], onDelete: Restrict, map: "fk_enrollments_term")
+  academicClass            AcademicClass?              @relation(fields: [tenantId, academicClassId], references: [tenantId, id], onDelete: Restrict, map: "fk_enrollments_class")
+  section                  AcademicSection?            @relation(fields: [tenantId, academicClassId, sectionId], references: [tenantId, academicClassId, id], onDelete: Restrict, map: "fk_enrollments_section")
+  replacesEnrollment       StudentEnrollment?          @relation("EnrollmentReplacement", fields: [tenantId, studentId, replacesEnrollmentId], references: [tenantId, studentId, id], onDelete: Restrict, map: "fk_enrollments_replaces")
+  replacedByEnrollments    StudentEnrollment[]         @relation("EnrollmentReplacement")
+  sectionTransfers         EnrollmentSectionTransfer[]
+  currentForProgramChanges ProgramChangeRequest[]      @relation("ProgramChangeCurrent")
+  resultingProgramChanges  ProgramChangeRequest[]      @relation("ProgramChangeResulting")
+  submissions              AssignmentSubmission[]
+  assessmentResults        AssessmentResult[]
+  attendanceRecords        AttendanceRecord[]
+  feeAssignments           FeeAssignment[]
+  payments                 Payment[]
+
+  // Companion SQL (Decision F, PROD-06): ENABLE/FORCE RLS;
+  // CHECK (term_id IS NULL OR academic_year_id IS NOT NULL);
+  // CHECK (section_id IS NULL OR academic_class_id IS NOT NULL);
+  // CHECK (replaces_enrollment_id IS NULL OR replaces_enrollment_id <> id);
+  // CHECK track exclusivity (GRADE_BASED_PROGRAM vs SKILL_BASED_PROGRAM vs STANDALONE_COURSE);
+  // PARTIAL UNIQUE uq_enrollment_active_grade_year (tenant_id, student_id, academic_year_id) WHERE enrollment_type = 'GRADE_BASED_PROGRAM' AND status = 'ACTIVE';
+  // INDEX idx_enrollments_section_capacity (tenant_id, section_id) WHERE section_id IS NOT NULL AND status IN ('PENDING', 'ACTIVE')
+  @@unique([tenantId, id], map: "uq_enrollments_tenant_id")
+  @@unique([tenantId, studentId, id], map: "uq_enrollments_tenant_student_id")
+  @@index([tenantId, studentId, status, enrolledAt(sort: Desc), id(sort: Asc)], map: "idx_enrollments_student_status")
+  @@map("student_enrollments")
+}
+
+model EnrollmentSectionTransfer {
+  id                  String   @id @default(uuid()) @db.Uuid
+  tenantId            String   @map("tenant_id") @db.Uuid
+  enrollmentId        String   @map("enrollment_id") @db.Uuid
+  fromSectionId       String?  @map("from_section_id") @db.Uuid
+  toSectionId         String   @map("to_section_id") @db.Uuid
+  reason              String   @db.VarChar(500)
+  transferredByUserId String   @map("transferred_by_user_id") @db.Uuid
+  transferredAt       DateTime @default(now()) @map("transferred_at") @db.Timestamptz
+
+  enrollment    StudentEnrollment @relation(fields: [tenantId, enrollmentId], references: [tenantId, id], onDelete: Restrict, map: "fk_sec_transfer_enrollment")
+  fromSection   AcademicSection?  @relation("TransferFromSection", fields: [tenantId, fromSectionId], references: [tenantId, id], onDelete: Restrict, map: "fk_sec_transfer_from_sec")
+  toSection     AcademicSection   @relation("TransferToSection", fields: [tenantId, toSectionId], references: [tenantId, id], onDelete: Restrict, map: "fk_sec_transfer_to_sec")
+  transferredBy User              @relation("EnrollmentTransferredBy", fields: [tenantId, transferredByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_sec_transfer_by_user")
+
+  // Companion SQL: ENABLE/FORCE RLS; Class 1 REVOKE UPDATE, DELETE, TRUNCATE; CHECK (from_section_id IS NULL OR from_section_id <> to_section_id)
+  @@unique([tenantId, id], map: "uq_sec_transfers_tenant_id")
+  @@index([tenantId, enrollmentId, transferredAt(sort: Desc)], map: "idx_sec_transfers_enrollment")
+  @@map("enrollment_section_transfers")
+}
+
+model ProgramChangeRequest {
+  id                    String                     @id @default(uuid()) @db.Uuid
+  tenantId              String                     @map("tenant_id") @db.Uuid
+  studentId             String                     @map("student_id") @db.Uuid
+  academicYearId        String                     @map("academic_year_id") @db.Uuid
+  currentEnrollmentId   String                     @map("current_enrollment_id") @db.Uuid
+  requestedProgramId    String                     @map("requested_program_id") @db.Uuid
+  requestedSectionId    String?                    @map("requested_section_id") @db.Uuid
+  resultingEnrollmentId String?                    @map("resulting_enrollment_id") @db.Uuid
+  reason                String                     @db.VarChar(500)
+  status                ProgramChangeRequestStatus @default(PENDING)
+  decisionNote          String?                    @map("decision_note") @db.VarChar(500)
+  requestedByUserId     String                     @map("requested_by_user_id") @db.Uuid
+  decidedByUserId       String?                    @map("decided_by_user_id") @db.Uuid
+  decidedAt             DateTime?                  @map("decided_at") @db.Timestamptz
+  createdAt             DateTime                   @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime                   @updatedAt @map("updated_at") @db.Timestamptz
+
+  student             Student            @relation(fields: [tenantId, studentId], references: [tenantId, id], onDelete: Restrict, map: "fk_prog_chg_student")
+  academicYear        AcademicYear       @relation(fields: [tenantId, academicYearId], references: [tenantId, id], onDelete: Restrict, map: "fk_prog_chg_year")
+  currentEnrollment   StudentEnrollment  @relation("ProgramChangeCurrent", fields: [tenantId, studentId, currentEnrollmentId], references: [tenantId, studentId, id], onDelete: Restrict, map: "fk_prog_chg_curr_enr")
+  resultingEnrollment StudentEnrollment? @relation("ProgramChangeResulting", fields: [tenantId, studentId, resultingEnrollmentId], references: [tenantId, studentId, id], onDelete: Restrict, map: "fk_prog_chg_res_enr")
+  requestedProgram    Program            @relation(fields: [tenantId, requestedProgramId], references: [tenantId, id], onDelete: Restrict, map: "fk_prog_chg_program")
+  requestedSection    AcademicSection?   @relation(fields: [tenantId, requestedSectionId], references: [tenantId, id], onDelete: Restrict, map: "fk_prog_chg_section")
+  requestedByUser     User               @relation("ProgramChangeRequestedBy", fields: [tenantId, requestedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_prog_chg_req_user")
+  decidedByUser       User?              @relation("ProgramChangeDecidedBy", fields: [tenantId, decidedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_prog_chg_dec_user")
+
+  // Companion SQL: ENABLE/FORCE RLS;
+  // CHECK (resulting_enrollment_id IS NULL OR resulting_enrollment_id <> current_enrollment_id);
+  // CHECK ((status = 'APPROVED' AND resulting_enrollment_id IS NOT NULL) OR (status IN ('PENDING', 'REJECTED') AND resulting_enrollment_id IS NULL));
+  // PARTIAL UNIQUE (tenant_id, student_id, academic_year_id) WHERE status = 'PENDING'
+  @@unique([tenantId, id], map: "uq_prog_chg_tenant_id")
+  @@index([tenantId, status, createdAt(sort: Desc), id(sort: Asc)], map: "idx_prog_chg_status_created")
+  @@map("program_change_requests")
+}
+
+// --- Domains 10, 11, 12 & 13 (LMS Coursework, Assessments, Attendance, Announcements) ---
+
+model CourseworkAssignment {
+  id                 String           @id @default(uuid()) @db.Uuid
+  tenantId           String           @map("tenant_id") @db.Uuid
+  offeringId         String           @map("offering_id") @db.Uuid
+  title              String           @db.VarChar(150)
+  description        String?          @db.VarChar(4000)
+  status             CourseworkStatus @default(DRAFT)
+  dueAt              DateTime?        @map("due_at") @db.Timestamptz
+  maxScore           Decimal?         @map("max_score") @db.Decimal(7, 2)
+  createdByTeacherId String           @map("created_by_teacher_id") @db.Uuid
+  updatedByTeacherId String?          @map("updated_by_teacher_id") @db.Uuid
+  publishedAt        DateTime?        @map("published_at") @db.Timestamptz
+  closedAt           DateTime?        @map("closed_at") @db.Timestamptz
+  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant           Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_coursework_tenant")
+  offering         CourseOffering         @relation(fields: [tenantId, offeringId], references: [tenantId, id], onDelete: Restrict, map: "fk_coursework_offering")
+  createdByTeacher TeacherProfile         @relation("CourseworkCreatedBy", fields: [tenantId, createdByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_coursework_created_by")
+  updatedByTeacher TeacherProfile?        @relation("CourseworkUpdatedBy", fields: [tenantId, updatedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_coursework_updated_by")
+  submissions      AssignmentSubmission[]
+
+  // Companion SQL: ENABLE/FORCE RLS; CHECK (max_score IS NULL OR (max_score > 0 AND max_score <= 10000))
+  @@unique([tenantId, id], map: "uq_coursework_tenant_id")
+  @@unique([tenantId, offeringId, id], map: "uq_coursework_offering_id")
+  @@index([tenantId, offeringId, status, dueAt(sort: Asc), id(sort: Asc)], map: "idx_coursework_offering_due")
+  @@map("coursework_assignments")
+}
+
+model AssignmentSubmission {
+  id                String           @id @default(uuid()) @db.Uuid
+  tenantId          String           @map("tenant_id") @db.Uuid
+  assignmentId      String           @map("assignment_id") @db.Uuid
+  offeringId        String           @map("offering_id") @db.Uuid
+  studentId         String           @map("student_id") @db.Uuid
+  enrollmentId      String           @map("enrollment_id") @db.Uuid
+  textResponse      String           @map("text_response") @db.VarChar(10000)
+  status            SubmissionStatus @default(SUBMITTED)
+  isGradePublished  Boolean          @default(false) @map("is_grade_published")
+  score             Decimal?         @db.Decimal(7, 2)
+  feedback          String?          @db.VarChar(1000)
+  submittedAt       DateTime         @default(now()) @map("submitted_at") @db.Timestamptz
+  gradedAt          DateTime?        @map("graded_at") @db.Timestamptz
+  gradedByTeacherId String?          @map("graded_by_teacher_id") @db.Uuid
+  updatedAt         DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  assignment      CourseworkAssignment @relation(fields: [tenantId, offeringId, assignmentId], references: [tenantId, offeringId, id], onDelete: Restrict, map: "fk_submissions_assignment")
+  student         Student              @relation(fields: [tenantId, studentId], references: [tenantId, id], onDelete: Restrict, map: "fk_submissions_student")
+  enrollment      StudentEnrollment    @relation(fields: [tenantId, studentId, enrollmentId], references: [tenantId, studentId, id], onDelete: Restrict, map: "fk_submissions_enrollment")
+  gradedByTeacher TeacherProfile?      @relation("SubmissionGradedBy", fields: [tenantId, gradedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_submissions_graded_by")
+
+  // Companion SQL: ENABLE/FORCE RLS; CHECK (score IS NULL OR score >= 0)
+  @@unique([tenantId, id], map: "uq_submissions_tenant_id")
+  @@unique([tenantId, assignmentId, studentId], map: "uq_submissions_assign_student")
+  @@index([tenantId, assignmentId, status, submittedAt(sort: Desc), id(sort: Asc)], map: "idx_submissions_assign_status")
+  @@index([tenantId, studentId, enrollmentId], map: "idx_submissions_student_enr")
+  @@map("assignment_submissions")
+}
+
+model Assessment {
+  id                          String           @id @default(uuid()) @db.Uuid
+  tenantId                    String           @map("tenant_id") @db.Uuid
+  offeringId                  String           @map("offering_id") @db.Uuid
+  title                       String           @db.VarChar(150)
+  kind                        AssessmentKind
+  description                 String?          @db.VarChar(4000)
+  status                      AssessmentStatus @default(DRAFT)
+  scheduledDate               DateTime?        @map("scheduled_date") @db.Date
+  maxScore                    Decimal          @map("max_score") @db.Decimal(7, 2)
+  resultsPublished            Boolean          @default(false) @map("results_published")
+  hasResultsEverBeenPublished Boolean          @default(false) @map("has_results_ever_been_published")
+  resultsPublishedAt          DateTime?        @map("results_published_at") @db.Timestamptz
+  resultsPublishedByTeacherId String?          @map("results_published_by_teacher_id") @db.Uuid
+  createdByTeacherId          String           @map("created_by_teacher_id") @db.Uuid
+  updatedByTeacherId          String?          @map("updated_by_teacher_id") @db.Uuid
+  createdAt                   DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                   DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant                    Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_assessments_tenant")
+  offering                  CourseOffering            @relation(fields: [tenantId, offeringId], references: [tenantId, id], onDelete: Restrict, map: "fk_assessments_offering")
+  createdByTeacher          TeacherProfile            @relation("AssessmentCreatedBy", fields: [tenantId, createdByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_assessments_created_by")
+  updatedByTeacher          TeacherProfile?           @relation("AssessmentUpdatedBy", fields: [tenantId, updatedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_assessments_updated_by")
+  resultsPublishedByTeacher TeacherProfile?           @relation("AssessmentResultsPubBy", fields: [tenantId, resultsPublishedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_assessments_pub_by")
+  results                   AssessmentResult[]
+  gradeRevisions            AssessmentGradeRevision[]
+
+  // Companion SQL: ENABLE/FORCE RLS;
+  // CHECK (max_score > 0 AND max_score <= 10000);
+  // CHECK (results_published = false OR has_results_ever_been_published = true)
+  @@unique([tenantId, id], map: "uq_assessments_tenant_id")
+  @@unique([tenantId, offeringId, id], map: "uq_assessments_offering_id")
+  @@index([tenantId, offeringId, status, scheduledDate(sort: Desc), id(sort: Asc)], map: "idx_assessments_offering_sched")
+  @@map("assessments")
+}
+
+model AssessmentResult {
+  id                   String                     @id @default(uuid()) @db.Uuid
+  tenantId             String                     @map("tenant_id") @db.Uuid
+  assessmentId         String                     @map("assessment_id") @db.Uuid
+  offeringId           String                     @map("offering_id") @db.Uuid
+  studentId            String                     @map("student_id") @db.Uuid
+  enrollmentId         String?                    @map("enrollment_id") @db.Uuid
+  entryStatus          AssessmentScoreEntryStatus @default(UNGRADED) @map("entry_status")
+  score                Decimal?                   @db.Decimal(7, 2)
+  remarks              String?                    @db.VarChar(500)
+  lastCorrectionReason String?                    @map("last_correction_reason") @db.VarChar(300)
+  recordedByTeacherId  String                     @map("recorded_by_teacher_id") @db.Uuid
+  recordedAt           DateTime                   @default(now()) @map("recorded_at") @db.Timestamptz
+  updatedAt            DateTime                   @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Independent required (tenantId, studentId) FK ensures nullable enrollmentId never skips student/tenant validation (MATCH SIMPLE)
+  student           Student                   @relation(fields: [tenantId, studentId], references: [tenantId, id], onDelete: Restrict, map: "fk_assess_results_student")
+  assessment        Assessment                @relation(fields: [tenantId, offeringId, assessmentId], references: [tenantId, offeringId, id], onDelete: Restrict, map: "fk_assess_results_assessment")
+  enrollment        StudentEnrollment?        @relation(fields: [tenantId, studentId, enrollmentId], references: [tenantId, studentId, id], onDelete: Restrict, map: "fk_assess_results_enrollment")
+  recordedByTeacher TeacherProfile            @relation("AssessmentResultRecordedBy", fields: [tenantId, recordedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_assess_results_recorded_by")
+  revisions         AssessmentGradeRevision[]
+
+  // Companion SQL: ENABLE/FORCE RLS;
+  // CHECK ((entry_status = 'SCORED' AND score IS NOT NULL AND score >= 0) OR (entry_status <> 'SCORED' AND score IS NULL))
+  @@unique([tenantId, id], map: "uq_assess_results_tenant_id")
+  @@unique([tenantId, assessmentId, studentId], map: "uq_assess_results_assess_student")
+  @@index([tenantId, studentId, assessmentId], map: "idx_assess_results_student_assess")
+  @@map("assessment_results")
+}
+
+model AssessmentGradeRevision {
+  id                           String                      @id @default(uuid()) @db.Uuid
+  tenantId                     String                      @map("tenant_id") @db.Uuid
+  assessmentId                 String                      @map("assessment_id") @db.Uuid
+  assessmentResultId           String                      @map("assessment_result_id") @db.Uuid
+  studentId                    String                      @map("student_id") @db.Uuid
+  previousEntryStatus          AssessmentScoreEntryStatus? @map("previous_entry_status")
+  previousScore                Decimal?                    @map("previous_score") @db.Decimal(7, 2)
+  newEntryStatus               AssessmentScoreEntryStatus  @map("new_entry_status")
+  newScore                     Decimal?                    @map("new_score") @db.Decimal(7, 2)
+  previousRemarks              String?                     @map("previous_remarks") @db.VarChar(500)
+  newRemarks                   String?                     @map("new_remarks") @db.VarChar(500)
+  correctionReason             String?                     @map("correction_reason") @db.VarChar(300)
+  wasPostPublicationCorrection Boolean                     @map("was_post_publication_correction")
+  changedByTeacherId           String                      @map("changed_by_teacher_id") @db.Uuid
+  changedAt                    DateTime                    @default(now()) @map("changed_at") @db.Timestamptz
+
+  assessment       Assessment       @relation(fields: [tenantId, assessmentId], references: [tenantId, id], onDelete: Restrict, map: "fk_grade_rev_assessment")
+  assessmentResult AssessmentResult @relation(fields: [tenantId, assessmentResultId], references: [tenantId, id], onDelete: Restrict, map: "fk_grade_rev_result")
+  student          Student          @relation(fields: [tenantId, studentId], references: [tenantId, id], onDelete: Restrict, map: "fk_grade_rev_student")
+  changedByTeacher TeacherProfile   @relation("GradeRevisionChangedBy", fields: [tenantId, changedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_grade_rev_changed_by")
+
+  // Companion SQL: ENABLE/FORCE RLS; Class 1 REVOKE UPDATE, DELETE, TRUNCATE;
+  // CHECK (was_post_publication_correction = false OR char_length(trim(correction_reason)) >= 5)
+  @@unique([tenantId, id], map: "uq_grade_rev_tenant_id")
+  @@index([tenantId, assessmentId, changedAt(sort: Desc), id(sort: Asc)], map: "idx_grade_rev_assess_changed")
+  @@map("assessment_grade_revisions")
+}
+
+model AttendanceSession {
+  id                   String   @id @default(uuid()) @db.Uuid
+  tenantId             String   @map("tenant_id") @db.Uuid
+  offeringId           String   @map("offering_id") @db.Uuid
+  attendanceDate       DateTime @map("attendance_date") @db.Date
+  createdByTeacherId   String   @map("created_by_teacher_id") @db.Uuid
+  updatedByTeacherId   String?  @map("updated_by_teacher_id") @db.Uuid
+  lastCorrectionReason String?  @map("last_correction_reason") @db.VarChar(300)
+  submittedAt          DateTime @default(now()) @map("submitted_at") @db.Timestamptz
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant           Tenant               @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_attend_sess_tenant")
+  offering         CourseOffering       @relation(fields: [tenantId, offeringId], references: [tenantId, id], onDelete: Restrict, map: "fk_attend_sess_offering")
+  createdByTeacher TeacherProfile       @relation("AttendanceCreatedBy", fields: [tenantId, createdByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_attend_sess_created_by")
+  updatedByTeacher TeacherProfile?      @relation("AttendanceUpdatedBy", fields: [tenantId, updatedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_attend_sess_updated_by")
+  records          AttendanceRecord[]
+  revisions        AttendanceRevision[]
+
+  // Companion SQL: ENABLE/FORCE RLS
+  @@unique([tenantId, id], map: "uq_attend_sess_tenant_id")
+  @@unique([tenantId, offeringId, id], map: "uq_attend_sess_offering_id")
+  @@unique([tenantId, offeringId, attendanceDate], map: "uq_attend_sess_offering_date")
+  @@index([tenantId, offeringId, attendanceDate(sort: Desc), id(sort: Asc)], map: "idx_attend_sess_offering_desc")
+  @@map("attendance_sessions")
+}
+
+model AttendanceRecord {
+  id               String           @id @default(uuid()) @db.Uuid
+  tenantId         String           @map("tenant_id") @db.Uuid
+  sessionId        String           @map("session_id") @db.Uuid
+  offeringId       String           @map("offering_id") @db.Uuid
+  studentId        String           @map("student_id") @db.Uuid
+  enrollmentId     String           @map("enrollment_id") @db.Uuid
+  attendanceDate   DateTime         @map("attendance_date") @db.Date
+  status           AttendanceStatus
+  note             String?          @db.VarChar(300)
+  correctionReason String?          @map("correction_reason") @db.VarChar(300)
+  recordedAt       DateTime         @default(now()) @map("recorded_at") @db.Timestamptz
+  updatedAt        DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+
+  session    AttendanceSession    @relation(fields: [tenantId, offeringId, sessionId], references: [tenantId, offeringId, id], onDelete: Restrict, map: "fk_attend_rec_session")
+  student    Student              @relation(fields: [tenantId, studentId], references: [tenantId, id], onDelete: Restrict, map: "fk_attend_rec_student")
+  enrollment StudentEnrollment    @relation(fields: [tenantId, studentId, enrollmentId], references: [tenantId, studentId, id], onDelete: Restrict, map: "fk_attend_rec_enrollment")
+  revisions  AttendanceRevision[]
+
+  // Companion SQL: ENABLE/FORCE RLS; note & correction_reason omitted from Student DTOs
+  @@unique([tenantId, id], map: "uq_attend_rec_tenant_id")
+  @@unique([tenantId, sessionId, id], map: "uq_attend_rec_session_id")
+  @@unique([tenantId, sessionId, studentId], map: "uq_attend_rec_session_student")
+  @@index([tenantId, studentId, attendanceDate(sort: Desc), id(sort: Asc)], map: "idx_attend_rec_student_date")
+  @@index([tenantId, offeringId, studentId, attendanceDate(sort: Desc)], map: "idx_attend_rec_off_student")
+  @@map("attendance_records")
+}
+
+model AttendanceRevision {
+  id                 String                   @id @default(uuid()) @db.Uuid
+  tenantId           String                   @map("tenant_id") @db.Uuid
+  offeringId         String                   @map("offering_id") @db.Uuid
+  sessionId          String                   @map("session_id") @db.Uuid
+  attendanceRecordId String                   @map("attendance_record_id") @db.Uuid
+  studentId          String                   @map("student_id") @db.Uuid
+  previousStatus     AttendanceStatus         @map("previous_status")
+  newStatus          AttendanceStatus         @map("new_status")
+  previousNote       String?                  @map("previous_note") @db.VarChar(300)
+  newNote            String?                  @map("new_note") @db.VarChar(300)
+  correctionMode     AttendanceCorrectionMode @map("correction_mode")
+  correctionReason   String                   @map("correction_reason") @db.VarChar(300)
+  changedByUserId    String                   @map("changed_by_user_id") @db.Uuid
+  changedAt          DateTime                 @default(now()) @map("changed_at") @db.Timestamptz
+
+  session       AttendanceSession @relation(fields: [tenantId, offeringId, sessionId], references: [tenantId, offeringId, id], onDelete: Restrict, map: "fk_attend_rev_session")
+  record        AttendanceRecord  @relation(fields: [tenantId, sessionId, attendanceRecordId], references: [tenantId, sessionId, id], onDelete: Restrict, map: "fk_attend_rev_record")
+  student       Student           @relation(fields: [tenantId, studentId], references: [tenantId, id], onDelete: Restrict, map: "fk_attend_rev_student")
+  changedByUser User              @relation("AttendanceRevChangedBy", fields: [tenantId, changedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_attend_rev_changed_by")
+
+  // Companion SQL (PROD-04): ENABLE/FORCE RLS; Class 1 REVOKE UPDATE, DELETE, TRUNCATE;
+  // CHECK (char_length(trim(correction_reason)) >= 5)
+  @@unique([tenantId, id], map: "uq_attend_rev_tenant_id")
+  @@index([tenantId, sessionId, changedAt(sort: Desc), id(sort: Asc)], map: "idx_attend_rev_session_changed")
+  @@index([tenantId, attendanceRecordId, changedAt(sort: Desc), id(sort: Asc)], map: "idx_attend_rev_rec_changed")
+  @@map("attendance_revisions")
+}
+
+model CourseAnnouncement {
+  id                   String             @id @default(uuid()) @db.Uuid
+  tenantId             String             @map("tenant_id") @db.Uuid
+  offeringId           String             @map("offering_id") @db.Uuid
+  title                String             @db.VarChar(150)
+  body                 String             @db.VarChar(5000)
+  status               AnnouncementStatus @default(DRAFT)
+  isEdited             Boolean            @default(false) @map("is_edited")
+  publishedAt          DateTime?          @map("published_at") @db.Timestamptz
+  archivedAt           DateTime?          @map("archived_at") @db.Timestamptz
+  createdByTeacherId   String             @map("created_by_teacher_id") @db.Uuid
+  publishedByTeacherId String?            @map("published_by_teacher_id") @db.Uuid
+  archivedByTeacherId  String?            @map("archived_by_teacher_id") @db.Uuid
+  updatedByTeacherId   String?            @map("updated_by_teacher_id") @db.Uuid
+  createdAt            DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime           @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant             Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_announce_tenant")
+  offering           CourseOffering         @relation(fields: [tenantId, offeringId], references: [tenantId, id], onDelete: Restrict, map: "fk_announce_offering")
+  createdByTeacher   TeacherProfile         @relation("AnnouncementCreatedBy", fields: [tenantId, createdByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_announce_created_by")
+  publishedByTeacher TeacherProfile?        @relation("AnnouncementPublishedBy", fields: [tenantId, publishedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_announce_published_by")
+  archivedByTeacher  TeacherProfile?        @relation("AnnouncementArchivedBy", fields: [tenantId, archivedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_announce_archived_by")
+  updatedByTeacher   TeacherProfile?        @relation("AnnouncementUpdatedBy", fields: [tenantId, updatedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_announce_updated_by")
+  revisions          AnnouncementRevision[]
+
+  // Companion SQL: ENABLE/FORCE RLS
+  @@unique([tenantId, id], map: "uq_announce_tenant_id")
+  @@index([tenantId, offeringId, status, publishedAt(sort: Desc), id(sort: Asc)], map: "idx_announce_offering_pub")
+  @@map("course_announcements")
+}
+
+model AnnouncementRevision {
+  id                String   @id @default(uuid()) @db.Uuid
+  tenantId          String   @map("tenant_id") @db.Uuid
+  announcementId    String   @map("announcement_id") @db.Uuid
+  title             String   @db.VarChar(150)
+  body              String   @db.VarChar(5000)
+  editedByTeacherId String   @map("edited_by_teacher_id") @db.Uuid
+  editedAt          DateTime @default(now()) @map("edited_at") @db.Timestamptz
+
+  announcement    CourseAnnouncement @relation(fields: [tenantId, announcementId], references: [tenantId, id], onDelete: Restrict, map: "fk_announce_rev_announce")
+  editedByTeacher TeacherProfile     @relation("AnnouncementRevEditedBy", fields: [tenantId, editedByTeacherId], references: [tenantId, id], onDelete: Restrict, map: "fk_announce_rev_edited_by")
+
+  // Companion SQL: ENABLE/FORCE RLS; Class 1 REVOKE UPDATE, DELETE, TRUNCATE
+  @@unique([tenantId, id], map: "uq_announce_rev_tenant_id")
+  @@index([tenantId, announcementId, editedAt(sort: Desc)], map: "idx_announce_rev_edited")
+  @@map("announcement_revisions")
+}
+
+// --- Domains 14 & 15 (Finance, Verification, Receipts & Idempotency) ---
+
+model FeeAssignment {
+  id                   String              @id @default(uuid()) @db.Uuid
+  tenantId             String              @map("tenant_id") @db.Uuid
+  studentId            String              @map("student_id") @db.Uuid
+  enrollmentId         String?             @map("enrollment_id") @db.Uuid
+  programId            String?             @map("program_id") @db.Uuid
+  courseId             String?             @map("course_id") @db.Uuid
+  academicYearId       String?             @map("academic_year_id") @db.Uuid
+  category             FeeCategory
+  title                String              @db.VarChar(150)
+  description          String?             @db.VarChar(500)
+  totalAmountMinor     BigInt              @map("total_amount_minor")
+  currency             String              @db.Char(3)
+  dueDate              DateTime?           @map("due_date") @db.Date
+  allowPartialPayments Boolean             @default(true) @map("allow_partial_payments")
+  status               FeeAssignmentStatus @default(UNPAID)
+  createdByUserId      String              @map("created_by_user_id") @db.Uuid
+  createdAt            DateTime            @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime            @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant        Tenant             @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_fee_assign_tenant")
+  // Independent required (tenantId, studentId) FK prevents nullable enrollmentId from bypassing student validation (MATCH SIMPLE)
+  student       Student            @relation(fields: [tenantId, studentId], references: [tenantId, id], onDelete: Restrict, map: "fk_fee_assign_student")
+  enrollment    StudentEnrollment? @relation(fields: [tenantId, studentId, enrollmentId], references: [tenantId, studentId, id], onDelete: Restrict, map: "fk_fee_assign_enrollment")
+  program       Program?           @relation(fields: [tenantId, programId], references: [tenantId, id], onDelete: Restrict, map: "fk_fee_assign_program")
+  course        Course?            @relation(fields: [tenantId, courseId], references: [tenantId, id], onDelete: Restrict, map: "fk_fee_assign_course")
+  academicYear  AcademicYear?      @relation(fields: [tenantId, academicYearId], references: [tenantId, id], onDelete: Restrict, map: "fk_fee_assign_year")
+  createdByUser User               @relation("FeeCreatedBy", fields: [tenantId, createdByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_fee_assign_created_by")
+  payments      Payment[]
+
+  // Companion SQL (Decision B): ENABLE/FORCE RLS; CHECK (total_amount_minor > 0 AND currency ~ '^[A-Z]{3}$')
+  @@unique([tenantId, id], map: "uq_fee_assign_tenant_id")
+  @@unique([tenantId, studentId, id], map: "uq_fee_assign_tenant_student_id")
+  @@index([tenantId, studentId, status, dueDate(sort: Asc), id(sort: Asc)], map: "idx_fee_assign_student_due")
+  @@map("fee_assignments")
+}
+
+model Payment {
+  id                   String        @id @default(uuid()) @db.Uuid
+  tenantId             String        @map("tenant_id") @db.Uuid
+  studentId            String        @map("student_id") @db.Uuid
+  feeAssignmentId      String?       @map("fee_assignment_id") @db.Uuid
+  enrollmentId         String?       @map("enrollment_id") @db.Uuid
+  amountMinor          BigInt        @map("amount_minor")
+  currency             String        @db.Char(3)
+  paymentMethod        PaymentMethod @map("payment_method")
+  status               PaymentStatus @default(PENDING_VERIFICATION)
+  paymentDate          DateTime      @map("payment_date") @db.Date
+  submittedAt          DateTime      @default(now()) @map("submitted_at") @db.Timestamptz
+  transactionReference String?       @map("transaction_reference") @db.VarChar(100)
+  notes                String?       @db.VarChar(500)
+  createdByUserId      String        @map("created_by_user_id") @db.Uuid
+  createdAt            DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime      @updatedAt @map("updated_at") @db.Timestamptz
+
+  tenant        Tenant               @relation(fields: [tenantId], references: [id], onDelete: Restrict, map: "fk_payments_tenant")
+  // Independent required (tenantId, studentId) FK closes MATCH SIMPLE gap when feeAssignmentId / enrollmentId are NULL
+  student       Student              @relation(fields: [tenantId, studentId], references: [tenantId, id], onDelete: Restrict, map: "fk_payments_student")
+  feeAssignment FeeAssignment?       @relation(fields: [tenantId, studentId, feeAssignmentId], references: [tenantId, studentId, id], onDelete: Restrict, map: "fk_payments_fee_assign")
+  enrollment    StudentEnrollment?   @relation(fields: [tenantId, studentId, enrollmentId], references: [tenantId, studentId, id], onDelete: Restrict, map: "fk_payments_enrollment")
+  createdByUser User                 @relation("PaymentCreatedBy", fields: [tenantId, createdByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_payments_created_by")
+  verification  PaymentVerification?
+  receipt       PaymentReceipt?
+
+  // Companion SQL (Decision B, PROD-01, PROD-09): ENABLE/FORCE RLS;
+  // CHECK (amount_minor > 0 AND currency ~ '^[A-Z]{3}$');
+  // REVOKE DELETE, TRUNCATE + BEFORE UPDATE immutability trigger locking core facts & settled state (VERIFIED | REJECTED);
+  // Covering partial index idx_payments_verified_balance (tenant_id, student_id, fee_assignment_id) INCLUDE (amount_minor) WHERE status = 'VERIFIED';
+  // Partial index (tenant_id, payment_date, payment_method) WHERE status = 'VERIFIED'
+  @@unique([tenantId, id], map: "uq_payments_tenant_id")
+  @@index([tenantId, status, submittedAt(sort: Desc), id(sort: Asc)], map: "idx_payments_status_submitted")
+  @@index([tenantId, studentId, submittedAt(sort: Desc), id(sort: Asc)], map: "idx_payments_student_submitted")
+  @@map("payments")
+}
+
+model PaymentVerification {
+  id               String                      @id @default(uuid()) @db.Uuid
+  tenantId         String                      @map("tenant_id") @db.Uuid
+  paymentId        String                      @map("payment_id") @db.Uuid
+  decision         PaymentVerificationDecision
+  decisionNote     String?                     @map("decision_note") @db.VarChar(500)
+  rejectionReason  String?                     @map("rejection_reason") @db.VarChar(500)
+  reviewedByUserId String                      @map("reviewed_by_user_id") @db.Uuid
+  reviewedAt       DateTime                    @default(now()) @map("reviewed_at") @db.Timestamptz
+  createdAt        DateTime                    @default(now()) @map("created_at") @db.Timestamptz
+
+  payment        Payment @relation(fields: [tenantId, paymentId], references: [tenantId, id], onDelete: Restrict, map: "fk_pay_verify_payment")
+  reviewedByUser User    @relation("VerificationReviewedBy", fields: [tenantId, reviewedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_pay_verify_reviewed_by")
+
+  // Companion SQL (PROD-09): ENABLE/FORCE RLS; Class 1 REVOKE UPDATE, DELETE, TRUNCATE;
+  // CHECK (decision <> 'REJECT' OR char_length(trim(rejection_reason)) >= 1)
+  @@unique([tenantId, id], map: "uq_pay_verify_tenant_id")
+  @@unique([tenantId, paymentId], map: "uq_pay_verify_tenant_payment")
+  @@map("payment_verifications")
+}
+
+model PaymentReceipt {
+  id                String   @id @default(uuid()) @db.Uuid
+  tenantId          String   @map("tenant_id") @db.Uuid
+  paymentId         String   @map("payment_id") @db.Uuid
+  originalFileName  String   @map("original_file_name") @db.VarChar(255)
+  mimeType          String   @map("mime_type") @db.VarChar(60)
+  fileSizeBytes     Int      @map("file_size_bytes")
+  evidenceReference String   @map("evidence_reference") @db.VarChar(120)
+  storageBucket     String   @map("storage_bucket") @db.VarChar(120)
+  storageObjectKey  String   @map("storage_object_key") @db.VarChar(512)
+  checksumSha256    String   @map("checksum_sha256") @db.Char(64)
+  uploadedByUserId  String   @map("uploaded_by_user_id") @db.Uuid
+  uploadedAt        DateTime @default(now()) @map("uploaded_at") @db.Timestamptz
+
+  payment        Payment @relation(fields: [tenantId, paymentId], references: [tenantId, id], onDelete: Restrict, map: "fk_pay_receipts_payment")
+  uploadedByUser User    @relation("ReceiptUploadedBy", fields: [tenantId, uploadedByUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_pay_receipts_uploaded_by")
+
+  // Companion SQL (ARCH-03, Decision C): ENABLE/FORCE RLS;
+  // CHECK (mime_type IN ('image/jpeg','image/png','image/webp','application/pdf') AND file_size_bytes > 0 AND file_size_bytes <= 10485760);
+  // Private S3/MinIO keys never exposed in Student/Cashier DTOs
+  @@unique([tenantId, id], map: "uq_pay_receipts_tenant_id")
+  @@unique([tenantId, paymentId], map: "uq_pay_receipts_tenant_payment")
+  @@unique([tenantId, evidenceReference], map: "uq_pay_receipts_tenant_evid")
+  @@map("payment_receipts")
+}
+
+model IdempotencyRecord {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  actorUserId    String   @map("actor_user_id") @db.Uuid
+  endpointKey    String   @map("endpoint_key") @db.VarChar(120)
+  idempotencyKey String   @map("idempotency_key") @db.VarChar(128)
+  requestHash    String   @map("request_hash") @db.Char(64)
+  responseStatus Int      @map("response_status")
+  responseBody   Json     @map("response_body") @db.JsonB
+  resourceId     String?  @map("resource_id") @db.Uuid
+  expiresAt      DateTime @map("expires_at") @db.Timestamptz
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  actorUser User @relation(fields: [tenantId, actorUserId], references: [tenantId, id], onDelete: Restrict, map: "fk_idemp_actor_user")
+
+  // Companion SQL: ENABLE/FORCE RLS; CHECK (char_length(idempotency_key) BETWEEN 8 AND 128)
+  @@unique([tenantId, id], map: "uq_idemp_tenant_id")
+  @@unique([tenantId, actorUserId, endpointKey, idempotencyKey], map: "uq_idemp_actor_endpoint_key")
+  @@index([expiresAt], map: "idx_idemp_expires_at")
+  @@map("idempotency_records")
+}

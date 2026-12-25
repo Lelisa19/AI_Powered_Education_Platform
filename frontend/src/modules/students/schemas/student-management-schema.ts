@@ -75,13 +75,24 @@ const STUDENT_GENDER_LABELS: Readonly<Record<StudentGender, string>> = {
 };
 
 const STUDENT_SOURCE_LABELS: Readonly<Record<StudentRegistrationSource, string>> = {
-    SELF_REGISTRATION: 'Self-Registered',
-    ADMIN_ACTIVATION: 'Admin Activation Link',
+    ADMIN_CREATED: 'Admin Created (Activation Link)',
+    PUBLIC_SELF_REGISTRATION: 'Public Self-Registration',
+    INVITATION: 'Invitation',
 };
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_PATTERN = /^[+\d()\s-]{7,25}$/;
 const CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _/-]{0,39}$/;
+
+export function isStudentRegistrationSource(
+    value: unknown
+): value is StudentRegistrationSource {
+    return (
+        value === 'ADMIN_CREATED' ||
+        value === 'PUBLIC_SELF_REGISTRATION' ||
+        value === 'INVITATION'
+    );
+}
 
 export function isStudentAccountStatus(value: unknown): value is StudentAccountStatus {
     return (
@@ -373,11 +384,15 @@ export function evaluateRegistrationDecisionEligibility(
             reason: 'Target account does not hold the STUDENT role.',
         };
     }
-    if (student.status === 'PENDING_ACTIVATION' || student.registrationSource === 'ADMIN_ACTIVATION') {
+    if (
+        student.status === 'PENDING_ACTIVATION' ||
+        student.registrationSource === 'ADMIN_CREATED' ||
+        student.registrationSource === 'INVITATION'
+    ) {
         return {
             allowed: false,
             reason:
-                'Admin-created Pending Activation accounts are activated by the student via their activation link, not through self-registration approval.',
+                'Admin-created and invited student accounts activate via their setup link rather than self-registration approval.',
         };
     }
     if (student.status !== 'PENDING_APPROVAL') {
@@ -433,11 +448,15 @@ export function evaluateStudentStatusToggleEligibility(
         return { allowed: true, reason: null, nextStatus: 'SUSPENDED' };
     }
     if (student.status === 'SUSPENDED') {
-        if (student.registrationSource === 'ADMIN_ACTIVATION' && !student.activatedAt) {
+        if (
+            (student.registrationSource === 'ADMIN_CREATED' ||
+                student.registrationSource === 'INVITATION') &&
+            !student.activatedAt
+        ) {
             return {
                 allowed: false,
                 reason:
-                    'This admin-created account has not completed student activation yet and cannot be reactivated manually.',
+                    'This admin-created or invited account has not completed student activation yet and cannot be reactivated manually.',
             };
         }
         return { allowed: true, reason: null, nextStatus: 'ACTIVE' };

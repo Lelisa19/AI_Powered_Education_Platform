@@ -1,8 +1,10 @@
 import {
     PROPOSED_SUPPORT_TICKET_PRIORITIES,
     PROPOSED_SUPPORT_TICKET_STATUSES,
+    SUPPORT_MESSAGE_AUTHOR_TYPES,
     type ProposedSupportTicketPriority,
     type ProposedSupportTicketStatus,
+    type SupportMessageAuthorType,
 } from '../types/platform-support.types';
 
 export const SUPPORT_REPLY_MAX_LENGTH = 4000;
@@ -24,6 +26,15 @@ export function isProposedSupportTicketPriority(
     return (
         typeof value === 'string' &&
         (PROPOSED_SUPPORT_TICKET_PRIORITIES as readonly string[]).includes(value)
+    );
+}
+
+export function isSupportMessageAuthorType(
+    value: unknown
+): value is SupportMessageAuthorType {
+    return (
+        typeof value === 'string' &&
+        (SUPPORT_MESSAGE_AUTHOR_TYPES as readonly string[]).includes(value)
     );
 }
 

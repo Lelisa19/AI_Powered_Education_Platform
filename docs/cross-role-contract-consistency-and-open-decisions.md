@@ -3,7 +3,7 @@
 **Document ID**: `Step-8.6B / Doc-6`  
 **Purpose**: Consolidate every cross-role entity/DTO conflict discovered in the frontend codebase, map canonical resolutions aligned with Approved Decisions A–F, classify all unresolved technical/product/security decisions transparently, and assess readiness for Step 8.6C / backend implementation.  
 **Scope**: Complete cross-role reconciliation spanning `PLATFORM_ADMIN`, `SCHOOL_ADMIN`, `SCHOOL_ACCOUNTANT`, `TEACHER`, and `STUDENT`.  
-**Revision Status**: Draft for Step 8.6B Architectural Review (`2026-12-19`).
+**Revision Status**: Step 8.6D Stage 1.3.1.3 Aligned Specification (`2026-12-25`). Reconciled across Step 8.6B–8.6C (`PROD-01`–`PROD-09` and `ARCH-01`–`ARCH-07` **APPROVED**) and Stage 1.2–1.3.1.3 (`backend/prisma/schema.prisma` `55` models, `C1`–`C4`, `E1`–`E3`, Prisma `7.10.1` toolchain); Stage 2 SQL migrations, PostgreSQL bootstrap, roles/grants, RLS policies, DB constraints/triggers, `SECURITY DEFINER` RPCs, and Express backend services remain unimplemented.
 
 ---
 
@@ -25,10 +25,10 @@
 
 ---
 
-## 2. Approved Decisions & Unresolved Assumptions Incorporated
+## 2. Approved Decisions & Deferred Release 2 Scope
 
-- **Locked Decisions**: All six mandatory product decisions (`A` Canonical Offering Identity, `B` Integer Minor-Unit Finance, `C` `payments.create` Permission Decoupling & Minimal Lookup, `D` `{ items, pagination }` Envelope, `E` Server-Derived Tenant Identity + Force RLS, `F` Academic Period / `PLANNED` Drafts / Historical Completed Read-Only Rules).
-- **Unresolved Decisions**: Explicitly enumerated in Section 5 without silent assumptions (auth transport, overpayment/advance credit, future non-2-decimal currency precision, academic year completion cascade & single-active constraints, refund/waiver/notification/AI endpoint contracts).
+- **Locked Decisions (`Step 8.6B`)**: All six mandatory product decisions (`A` Canonical Offering Identity, `B` Integer Minor-Unit Finance, `C` `payments.create` Permission Decoupling & Minimal Lookup, `D` `{ items, pagination }` Envelope, `E` Server-Derived Tenant Identity + Force RLS, `F` Academic Period / `PLANNED` Drafts / Historical Completed Read-Only Rules).
+- **Approved Architecture & Product Register (`Step 8.6C.3C`)**: `PROD-01`–`PROD-09` and `ARCH-01`–`ARCH-07` finalized in Section 5 & [database-architecture-decisions-and-readiness.md](./database-architecture-decisions-and-readiness.md); only Release 2 feature contracts (`invoices`, `refunds`, `notifications`, `live-classes`, Release 2 AI model/dimensions per `PROD-08`/`ARCH-07`) remain deferred.
 
 ---
 
@@ -64,42 +64,46 @@
 
 ---
 
-## 5. Unresolved Decision Register
+## 5. Finalized Decision Register & Release 2 Deferrals
 
-### A. Approved & Locked Decisions (Finalized by Product — Mandatory)
+### A. Approved & Locked Foundational Decisions (`Step 8.6B` — Mandatory)
 - **Decision A**: Canonical `offeringId` (`CourseOffering`) + separate `OfferingInstructor` membership; shared co-instructor coursework/LMS access; student access via owned enrollment & curriculum.
 - **Decision B**: Integer `*Minor` monetary units + ISO-4217 `currency` across all roles; `VERIFIED`-only balance reduction; backend authoritative arithmetic; PostgreSQL `BIGINT` safe-integer limit/serialization rule (`number` within safe bounds, explicit versioning if larger).
 - **Decision C**: `payments.create` independent of `payments.read`/`students.read`; dedicated minimal cashier lookup exposing selection identity, outstanding balance, and eligible unpaid fees without payment history/receipts/verification/notes.
 - **Decision D**: `{ items: T[], pagination: { page, limit, total, totalPages } }` only (`totalPages = 1` if `total === 0`); deterministic tie-breaker sort; strict validation on bounded authorization contexts.
-- **Decision E**: Backend-derived & verified tenant identity (`X-Requested-Tenant-Domain` untrusted hint only); PostgreSQL `ENABLE` + `FORCE ROW LEVEL SECURITY` with transaction-scoped `SET LOCAL` and non-`BYPASSRLS` DB role; tenant-aware composite FKs.
+- **Decision E**: Backend-derived & verified tenant identity (`X-Requested-Tenant-Domain` untrusted hint only); PostgreSQL `ENABLE` + `FORCE ROW LEVEL SECURITY` with transaction-scoped `set_config('app.current_tenant_id', $1, true)` and non-`BYPASSRLS` split DB roles; tenant-aware composite FKs.
 - **Decision F**: `COMPLETED`/`ARCHIVED` year & term locks; no year archive with active terms; reopen requires authorized action & audit; `PLANNED` permits LMS drafts only (`ACTIVE` required to publish/take attendance/submit); Student completed-enrollment history read-only; optional period on skill/standalone enrollments; preserve immutable enrollment/transfer/program-change logs.
 
-### B. Engineering Decisions Finalized from Existing Code & Technical Requirements
+### B. Engineering Standards Finalized from Existing Code
 - Adopt `ApiError` normalized `{ code?, message, errors?: Record<string, string[]> }` error contract (`api-error.ts`).
 - Enforce `Idempotency-Key` (`8–128` printable chars) on `POST /finance/payments` and `POST /student/assignments/:id/submissions`.
 - Keep school calendar dates as strict `YYYY-MM-DD` strings (`DATE`) and timestamps as ISO-8601 UTC (`TIMESTAMPTZ`), with server-evaluated `schoolTimezone` + `schoolToday`.
-- Protect receipts behind short-lived `https:` signed URLs or authorized binary streams (`FORBIDDEN_RECEIPT_STORAGE_KEYS` never serialized).
+- Protect receipts behind short-lived `https:` signed URLs (`<= 5 min`) or authorized binary download endpoints (`FORBIDDEN_RECEIPT_STORAGE_KEYS` never serialized).
 - Preserve existing `PERMISSIONS.*` and `PLATFORM_PERMISSIONS.*` strings without breaking changes.
 
-### C. Product Decisions Still Unresolved (Do Not Assume in Code)
-1. **Overpayment & Advance Credit Policy (`Decision B`)**: Existing schemas reject `amountMinor > outstandingBalanceMinor`. Confirm whether advance-credit balances or overpayments will remain permanently forbidden or require a future credit-wallet contract.
-2. **Multi-Currency Decimal Exponents (`Decision B`)**: Existing utilities hardcode `100` (`ETB`, 2 decimals). Confirm whether `0`-decimal (`JPY`) or `3`-decimal (`KWD`) currencies are in roadmap scope before building the currency-exponent table.
-3. **Academic Year Completion & Active Children (`Decision F`)**: When a School Admin marks an `AcademicYear` `COMPLETED`, must active `AcademicTerm`s and open `ACTIVE` student enrollments (a) block closure until manually closed, OR (b) transition via an explicit atomic batch-close workflow (`ACTIVE -> COMPLETED`)? Same for whether creating a `Term` as `ACTIVE` is prohibited inside a `PLANNED` year.
-4. **Single-Active Academic Year vs. Overlapping Active Years**: `AcademicYearMutationResponse.previousActiveAcademicYear` hints at a single-active-year policy per school; confirm whether a school may run two `ACTIVE` academic years concurrently during term overlap or strictly one.
-5. **Reopening & Post-Lock Attendance Correction Policy**: Confirm exact role/permission (`academic_years.activate` + mandatory reason) for `COMPLETED -> ACTIVE` reopening, and whether Teacher Attendance sessions have a time window (e.g., `24h` vs `term.status === 'ACTIVE'`) after submission before `session.isEditable` locks.
-6. **Student Visibility During `SUSPENDED` Enrollment or `PENDING` Account Status**: Confirm whether a `SUSPENDED` enrollment stays completely hidden or remains read-only in `/student/courses`, and finalize exact restricted dashboard copy/endpoints under `allowPendingStudentPortalAccess`.
-7. **Assignment Deletion / Reversion Policy**: Confirm whether `PUBLISHED` assignments with zero submissions may revert to `DRAFT`, and whether `DRAFT` coursework deletion follows Assessment `Step 7.8F` rules when a period closes.
-8. **Future Module Specifications**: Refunds (`payments.refund`), Invoices (`/finance/invoices`), Fee Waiver (`-> WAIVED`), Student Self-Enrollment approval (`PENDING` -> `ACTIVE | REJECTED`), Notifications (`/notifications`), Live Classes, School Support Submission (`SUPPORT.*`), School Audit Logs (`AUDIT_LOGS.READ`), and AI Assistant endpoints remain unspecified in existing frontend modules and require dedicated contracts prior to implementation.
+### C. Approved Product Decisions (`PROD-01`–`PROD-09` — Approved in Step 8.6C.3C)
+*(Authoritative details maintained in [database-architecture-decisions-and-readiness.md](./database-architecture-decisions-and-readiness.md) §2)*:
+1. **`PROD-01` (Approved)**: Reject overpayments (`amountMinor > remainingMinor` / `> outstandingBalanceMinor` -> `400`/`409`) in Release 1 (`ETB` 2-decimal precision; non-2-decimal currency exponents deferred to Release 2).
+2. **`PROD-02` (Approved)**: Block archiving/completing an `AcademicYear` while `ACTIVE` child terms remain (`409 Conflict`).
+3. **`PROD-03` (Approved)**: DB enforces **strictly one `ACTIVE` academic year per tenant** via partial unique index **`uq_academic_year_single_active` (`(tenant_id) WHERE status = 'ACTIVE'`)** while allowing new `PLANNED` (and historical `COMPLETED`/`ARCHIVED`) years concurrently (`school_settings.default_academic_year_id` stays strictly a UI/operational default preference).
+4. **`PROD-04` (Approved)**: Teachers may correct submitted attendance **during an `ACTIVE` term**, requiring a **mandatory reason** (`5–300` chars) and appending immutable **`attendance_revisions`** audit history (`Class 1`); post-completion corrections are blocked for ordinary teacher edits (`409`) and require an **authorized exceptional process** (DTO `isEditable` is a derived UI display hint only).
+5. **`PROD-05` (Approved)**: A **`SUSPENDED` student account cannot access the platform** or **any current or historical academic records** (`403` + immediate session revocation — `COMPLETED` enrollment status never overrides account suspension); **authorized school staff retain historical access** per RBAC.
+6. **`PROD-06` (Approved)**: **`PENDING` enrollments reserve section capacity alongside `ACTIVE` enrollments** (`academic_sections FOR UPDATE` lock checking `COUNT(status IN ('PENDING', 'ACTIVE')) <= capacity`); `PENDING -> ACTIVE` promotes in place without double-counting; `REJECTED`, cancelled (`WITHDRAWN`), and expired requests release capacity cleanly (paired with student-year `uq_enrollment_active_grade_year`).
+7. **`PROD-07` (Approved Baseline)**: Partial uniqueness restricted to concrete sectioned `PROGRAM_COURSE` (`CourseOffering`); standalone/skill cohorts stay flexible.
+8. **`PROD-08` (Approved)**: Phase 2 reserved modules (`refunds`, `invoices`, `waivers`, `PENDING` student self-enrollment UI, `notifications`, `live-classes`, `recordings`, `report-cards`, `analytics`, `groups`, `SUPPORT.*`, `AUDIT_LOGS.READ`, `ai`) excluded from Release 1 operational schemas & functions.
+9. **`PROD-09` (Approved Baseline)**: `REJECTED` payments remain terminal in Release 1 (`1:1 UNIQUE (tenant_id, payment_id)`, replacement `POST /finance/payments` + fresh `Idempotency-Key` required).
 
-### D. Backend Implementation Decisions Remaining
-1. **Authentication Session Transport (`README.md:110`)**: Confirm `HttpOnly; Secure; SameSite` cookie sessions (requiring `withCredentials: true` + CSRF mitigation on cross-origin dev/custom domains) vs Authorization header JWT + refresh rotation.
-2. **Express / Prisma Validation & RLS Execution Architecture**: Exact Prisma `$extends` / async-local-storage `$transaction` helper enforcing `SET LOCAL app.current_tenant_id` without pooled connection leakage.
-3. **File Storage & Async Queue Technology**: Target S3-compatible object storage vs local volume for receipts/branding, plus Redis/BullMQ vs DB transactional outbox (`backend/src/events/`) for emails/notifications/AI indexing.
+### D. Approved Architecture & Infrastructure Decisions (`ARCH-01`–`ARCH-07` — Approved in Step 8.6C.3C)
+1. **`ARCH-01` (Approved)**: Stateful PostgreSQL-backed sessions (`platform_auth_sessions` & RLS-protected `school_auth_sessions`) storing SHA-256 token hashes; host-only `HttpOnly; Secure; SameSite=Lax` cookies; CSRF protection + strict origin checks; immediate revocation; domain resolved before school session access; frontend Axios clients enable `withCredentials: true` + CSRF support.
+2. **`ARCH-02` (Approved)**: Local dev & CI use dedicated migration steps; staging & production run a separate pre-deployment migration job with `edu_migrator` credentials never mounted in API runtime; DBA bootstrap documented separately; backward-compatible expand/deploy/contract migrations.
+3. **`ARCH-03` (Approved)**: Private S3-compatible storage (MinIO locally); private receipts (`payment_receipts`) strictly separated from public branding assets (`school_media_assets`); DB stores internal storage keys; verified tenant/permission checks before short-lived signed URLs or authenticated download endpoints.
+4. **`ARCH-04` (Approved)**: PostgreSQL `FOR UPDATE SKIP LOCKED` polling on consolidated `outbox_events` (`background_jobs` merged cleanly) for Release 1 via dedicated **`edu_worker_runtime`** (HTTP `edu_school_runtime` never claims cross-tenant events); restore tenant context before data access; no PII/financial secrets in payloads.
+5. **`ARCH-05` (Approved)**: Same-origin edge reverse proxy with `Host` / trusted edge-overwritten `X-Forwarded-Host` inside strict proxy IP/CIDR allowlist (never `trust proxy = true`); only `VERIFIED && ACTIVE` domains resolved; `X-Requested-Tenant-Domain` never authoritative; Vite `/api` proxy locally; `session.tenantId === resolvedTenantId`.
+6. **`ARCH-06` (Approved)**: Corrected Hybrid Architecture (`edu_school_runtime`, `edu_platform_service`, `edu_worker_runtime` all `NOBYPASSRLS`; `NOLOGIN edu_support_rpc_owner` owning static-SQL `platform_rpc.*` `SECURITY DEFINER` RPCs; `school_onboarding_states` protected via dual RLS; zero direct `users` grants on `edu_platform_service`).
+7. **`ARCH-07` (Approved)**: PostgreSQL `pgvector` for Release 2 AI retrieval (`FORCE RLS` + relational ACL pre-filters); verify host `pgvector` support; model/dimensions decided in Release 2 design; **zero AI tables or functions in Release 1 per `PROD-08`**.
 
-### E. Security Decisions Requiring Explicit Review
-1. **Platform Admin Privilege Boundary**: Confirm whether Platform Admin actions querying tenant summaries (`Onboarding`, `Support`) use a narrow read-only DB role/view rather than disabling RLS globally.
-2. **Reverse-Proxy Trust Chain (`X-Requested-Tenant-Domain`)**: Lock strict trusted reverse-proxy host validation (`Host` vs allowed custom domain SNI/DNS records) so untrusted clients cannot spoof tenant domains across deployments.
-3. **Account Lockout, Invitation Token TTL & Session Revocation**: Confirm expiration TTLs for Staff/Platform invitations (`24h`–`72h`), brute-force rate limits on `/auth/login` & `/invitations/validate`, and immediate session invalidation upon staff disable / student suspension / password change.
+### E. Remaining Release 2 Scope Extensions (Explicitly Deferred per `PROD-08`)
+- Confirming exact non-2-decimal currency exponent tables, Release 2 AI embedding model & vector dimensions (`ARCH-07`), and future Phase 2 functional contracts (`invoices`, `payments.refund`, fee waivers, `notifications`, `live-classes`, school audit log & support submission UIs).
 
 ---
 
@@ -122,9 +126,8 @@
    - Expand Vitest coverage for Student Portal (currently `0%`), scorebook saves, cashier `payments.create`-only workflow, and modal cross-owner isolation.
 
 ### 6.3 Critical Database Relationships & Recommended Implementation Sequence
-- **Critical DB Attention Points**: Composite `(tenant_id, id)` FKs on all tenant children; partial unique `NULLS NOT DISTINCT` on `CourseOffering` (preventing co-instructor duplication while permitting parallel classes/terms/sections); partial unique single-active grade enrollment per `(tenant_id, student_id, academic_year_id)`; immutable ledger tables (`payments`, `assessment_grade_revisions`, `enrollment_section_transfers`, `program_change_requests`); non-`BYPASSRLS` Prisma transaction wrapper with `FORCE ROW LEVEL SECURITY`.
-- **Recommended Sequence**:
-  1. Resolve Open Product Decisions (§5.C) & Authentication Transport ADR (`§5.D.1`).
-  2. **Step 8.6C / Database Architecture**: Author authoritative PostgreSQL + Prisma schema, composite constraints, RLS policies, and migration tests.
-  3. **Backend Core Foundation**: Auth/session middleware, domain-to-tenant resolver, transaction-scoped RLS Prisma wrapper, shared pagination/error/idempotency middleware.
-  4. **Incremental Backend + Synchronized Frontend Cutover**: Implement & contract-test in order: (a) Auth + Platform Admin + Onboarding/Domains -> (b) School Profile/Settings/Staff/Academic/Programs/Offerings -> (c) Students & Enrollments -> (d) Finance (`*Minor`, `payments.create` lookup, receipt storage, verification) -> (e) Teacher & Student LMS (`offeringId`, period/historical read-only rules) -> (f) Background Jobs, Notifications, Live Classes, & AI RAG retrieval.
+- **Critical DB Attention Points**: Composite `(tenant_id, id)` FKs on all tenant children; partial unique `uq_academic_year_single_active` (`PROD-03`); partial unique `NULLS NOT DISTINCT` on `CourseOffering` (preventing co-instructor duplication while permitting parallel classes/terms/sections); partial unique single-active grade enrollment per `(tenant_id, student_id, academic_year_id)` + **`academic_sections FOR UPDATE` section capacity reservation across `PENDING` + `ACTIVE` (`PROD-06`)**; immutable ledger/revision tables (`payments`, `payment_verifications`, `assessment_grade_revisions`, **`attendance_revisions` (`PROD-04`)**, `announcement_revisions`, `enrollment_section_transfers`, `program_change_requests`); non-`BYPASSRLS` Prisma transaction wrapper with `FORCE ROW LEVEL SECURITY`.
+- **Recommended Sequence (Stage 1.3 Complete -> Ready for Stage 2 Entry)**:
+  1. **Step 8.6D — Stage 1 Complete; Stage 2 Pending**: Authoritative Release 1 Prisma schema (`backend/prisma/schema.prisma`, `55` models) and Prisma `7.10.1` toolchain configuration are authored and verified (`Stages 1.2–1.3.1.3`); **Stage 2** companion SQL migrations (`ENABLE`/`FORCE ROW LEVEL SECURITY` on Tier 3 + `support_tickets*` + `school_onboarding_states`, PostgreSQL bootstrap, `edu_*` roles/grants, DB constraints/triggers, `platform_rpc.*` `SECURITY DEFINER` functions) remain unimplemented.
+  2. **Backend Core Foundation**: Domain reverse-proxy CIDR middleware (`ARCH-05`), stateful cookie/CSRF session validator (`ARCH-01`), transaction-scoped RLS wrappers (`schoolPrisma`, `platformPrisma`, `workerPrisma`), shared pagination/error/idempotency middleware.
+  3. **Incremental Backend + Synchronized Frontend Cutover**: Implement & contract-test in order: (a) Auth + Platform Admin + Onboarding/Domains -> (b) School Profile/Settings/Media/Staff/Academic/Programs/Offerings -> (c) Students & Enrollments -> (d) Finance (`*Minor`, `payments.create` lookup, private S3/MinIO receipts, 13-step verification) -> (e) Teacher & Student LMS (`offeringId`, period/historical read-only rules) -> (f) `edu_worker_runtime` PostgreSQL `SKIP LOCKED` outbox worker, plus Release 2 extension modules when contracted.

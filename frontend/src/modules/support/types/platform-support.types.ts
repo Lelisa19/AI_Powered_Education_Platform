@@ -58,7 +58,13 @@ export const SUPPORT_SORT_FIELDS: readonly SupportSortField[] = [
 
 export type SupportSortOrder = 'desc' | 'asc';
 
-export type SupportMessageAuthorType = 'SCHOOL_USER' | 'PLATFORM_ADMIN' | 'SYSTEM';
+export type SupportMessageAuthorType = 'SCHOOL_STAFF' | 'PLATFORM_ADMIN' | 'SYSTEM';
+
+export const SUPPORT_MESSAGE_AUTHOR_TYPES: readonly SupportMessageAuthorType[] = [
+    'PLATFORM_ADMIN',
+    'SCHOOL_STAFF',
+    'SYSTEM',
+];
 
 export interface SupportAssigneeSummary {
     id: string;

@@ -185,10 +185,18 @@ function parseSupportMessage(data: unknown, index: number): SupportTicketMessage
         );
     }
 
+    const normalizedAuthorType = authorType.trim();
+    if (normalizedAuthorType.toUpperCase() === 'SCHOOL_USER') {
+        throw new ApiError(
+            "Invalid backend support payload: obsolete authorType 'SCHOOL_USER' is not permitted; use 'SCHOOL_STAFF'.",
+            502
+        );
+    }
+
     return {
         id: id.trim(),
         ticketId: ticketId.trim(),
-        authorType: authorType.trim(),
+        authorType: normalizedAuthorType,
         authorId: parseOptionalNullableString(authorId, `messages[${index}].authorId`),
         authorName: parseOptionalNullableString(authorName, `messages[${index}].authorName`),
         authorRoleLabel: parseOptionalNullableString(
@@ -243,6 +251,14 @@ function parseSupportTicket(data: unknown): PlatformSupportTicket {
         );
     }
 
+    const normalizedStatus = status.trim();
+    if (normalizedStatus.toUpperCase() === 'WAITING_ON_SCHOOL') {
+        throw new ApiError(
+            "Invalid backend support ticket payload: obsolete status 'WAITING_ON_SCHOOL' is not permitted; use 'AWAITING_SCHOOL'.",
+            502
+        );
+    }
+
     let parsedMessages: SupportTicketMessage[] | null | undefined;
     if (messages === undefined) {
         parsedMessages = undefined;
@@ -264,7 +280,7 @@ function parseSupportTicket(data: unknown): PlatformSupportTicket {
         description: parseOptionalNullableString(description, 'description'),
         category: category.trim(),
         priority: priority.trim(),
-        status: status.trim(),
+        status: normalizedStatus,
         assignedAdmin: parseAssigneeSummary(assignedAdmin),
         submittedByName: parseOptionalNullableString(submittedByName, 'submittedByName'),
         submittedByEmail: parseOptionalNullableString(submittedByEmail, 'submittedByEmail'),

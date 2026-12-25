@@ -10,7 +10,13 @@ export type StudentAccountStatus =
 
 export type StudentAccountStatusFilter = 'ALL' | StudentAccountStatus;
 
-export type StudentRegistrationSource = 'SELF_REGISTRATION' | 'ADMIN_ACTIVATION';
+export const STUDENT_REGISTRATION_SOURCES = [
+    'ADMIN_CREATED',
+    'PUBLIC_SELF_REGISTRATION',
+    'INVITATION',
+] as const;
+
+export type StudentRegistrationSource = (typeof STUDENT_REGISTRATION_SOURCES)[number];
 
 export type StudentGender =
     | 'FEMALE'

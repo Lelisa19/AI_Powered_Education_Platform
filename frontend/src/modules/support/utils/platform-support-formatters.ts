@@ -36,7 +36,7 @@ const SORT_FIELD_LABELS: Record<string, string> = {
 };
 
 const AUTHOR_TYPE_LABELS: Record<string, string> = {
-    SCHOOL_USER: 'School Contact',
+    SCHOOL_STAFF: 'School Staff',
     PLATFORM_ADMIN: 'Platform Admin',
     SYSTEM: 'System Event',
 };

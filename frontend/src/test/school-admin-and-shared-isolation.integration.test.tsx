@@ -218,8 +218,8 @@ function buildStudentPayload(
         roles: ['STUDENT' as const],
         status,
         registrationSource: (status === 'PENDING_APPROVAL'
-            ? 'SELF_REGISTRATION'
-            : 'ADMIN_ACTIVATION') as 'SELF_REGISTRATION' | 'ADMIN_ACTIVATION',
+            ? 'PUBLIC_SELF_REGISTRATION'
+            : 'ADMIN_CREATED') as 'PUBLIC_SELF_REGISTRATION' | 'ADMIN_CREATED',
         studentCode: `STU-${id}`,
         phone: null,
         createdAt: '2026-01-10T00:00:00.000Z',
